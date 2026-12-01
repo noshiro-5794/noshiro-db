@@ -214,8 +214,10 @@ For an established work, validate archived AI synopsis citations before
 considering another model call. Generate missing localized metadata from the
 current eligible sources, check the evidence again at publication, and switch
 the revision pointer in the same transaction. Preserve the original title.
-Malformed JSON consumes a validation attempt and retains the model's reported
-usage. One repair attempt is available for the same evidence, prompt and model.
+Each model request numbers its field candidates locally. Publication resolves
+those numbers back to the original fact and observation links. Invalid JSON
+or reply fields consume a validation attempt and retain reported usage. One
+repair attempt is available for the same evidence, prompt and model.
 Credit, release and episode details continue to come from source observations.
 The public synopsis carries an AI label. Citation and source audit records live
 with the revision.

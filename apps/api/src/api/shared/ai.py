@@ -26,10 +26,12 @@ class AIError(RuntimeError):
 
 
 class AIResponseFormatError(AIError):
-    """A metered completion that could not be read as a JSON object."""
+    """A metered completion that failed structured response validation."""
 
-    def __init__(self, usage: dict[str, Any]) -> None:
-        super().__init__("AI provider did not return a JSON object")
+    def __init__(
+        self, usage: dict[str, Any], *, message: str = "AI provider did not return a JSON object"
+    ) -> None:
+        super().__init__(message)
         self.usage = usage
 
 

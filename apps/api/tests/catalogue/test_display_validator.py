@@ -1,7 +1,12 @@
 from typing import Any
+from unittest.mock import AsyncMock
 
+import pytest
+
+from api.contexts.presentation import agent
 from api.contexts.presentation.display import DisplayProposal, validate
 from api.contexts.presentation.rules import propose
+from api.shared.ai import AIResponseFormatError
 
 
 def bundle() -> dict[str, Any]:
@@ -44,6 +49,40 @@ def bundle() -> dict[str, Any]:
 def test_rule_proposal_is_valid() -> None:
     data = bundle()
     assert validate(data, propose(data)) == []
+
+
+@pytest.mark.asyncio
+async def test_model_fields_resolve_to_their_original_evidence(monkeypatch) -> None:
+    data = bundle()
+    data["ai_evidence"] = True
+    evidence_id = "00000000-0000-0000-0000-000000000001:00000000-0000-0000-0000-000000000002:-1"
+    data["fields"] = [{"id": evidence_id, "key": "director", "values": ["A. Example"]}]
+    complete = AsyncMock(
+        return_value=(
+            {"fields": [{"field_id": 1, "label": "Director"}, {"field_id": 3, "label": "Writer"}]},
+            {},
+        )
+    )
+    monkeypatch.setattr(agent, "complete_json", complete)
+
+    result, _ = await agent.propose_with_model(data)
+
+    assert complete.await_args.kwargs["payload"]["fields"][0]["id"] == 1
+    assert [field.evidence_id for field in result.fields] == [evidence_id]
+    assert data["fields"][0]["id"] == evidence_id
+
+
+@pytest.mark.asyncio
+async def test_bad_model_field_shape_keeps_token_usage(monkeypatch) -> None:
+    data = bundle()
+    data["ai_evidence"] = True
+    usage = {"input_tokens": 200, "output_tokens": 40}
+    monkeypatch.setattr(
+        agent, "complete_json", AsyncMock(return_value=({"fields": [{"label": "Director"}]}, usage))
+    )
+    with pytest.raises(AIResponseFormatError) as raised:
+        await agent.propose_with_model(data)
+    assert raised.value.usage == usage
 
 
 def test_unknown_title_is_rejected() -> None:
