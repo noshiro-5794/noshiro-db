@@ -18,6 +18,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.contexts.synchronization.catalogue_changes import new_work
 from api.db import fetch
 
 WORK_TYPES = frozenset(
@@ -165,11 +166,10 @@ async def map_work(
         entity_id=entity_id,
         method=method,
     )
-    work_id = await ensure_work(
-        session,
-        entity_id=entity_id,
-        work_type=work_type_for(mapped_data.get("subject_type")),
-    )
+    work_type = work_type_for(mapped_data.get("subject_type"))
+    work_id = await ensure_work(session, entity_id=entity_id, work_type=work_type)
+    if created and work_type in {"anime", "galgame", "game"}:
+        await new_work(session, entity_id)
     return MappedWork(entity_id=entity_id, work_id=work_id, created=created)
 
 

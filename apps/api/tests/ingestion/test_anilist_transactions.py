@@ -8,7 +8,7 @@ from api.contexts.ingestion import entities, facts, records
 from api.contexts.ingestion import observations as ingestion
 from api.db import fetch
 from api.integrations.providers import anilist as anilist_provider
-from api.worker import anilist_airing, anilist_import, importing, jobs
+from api.worker import anilist_airing, anilist_import, anilist_refresh, importing, jobs
 from api.worker.tasks import maintenance as tasks
 
 MEDIA = {
@@ -474,3 +474,12 @@ async def test_season_promotion_preserves_full_work_metadata(anilist_session):
     )
     assert rows[0].payload["description"] == "Complete work details"
     assert rows[0].payload["genres"] == ["Fantasy"]
+
+
+@pytest.mark.asyncio
+async def test_quarter_reuse_only_reads_current_unarchived_detail(anilist_session):
+    await fetch(anilist_session, "UPDATE provider SET storage_policy='unknown' RETURNING id", {})
+    await anilist_import.import_media(anilist_session, MEDIA)
+    assert await anilist_refresh.prior_media(anilist_session, "1") == MEDIA
+    await fetch(anilist_session, "UPDATE provider SET storage_policy='allowed' RETURNING id", {})
+    assert await anilist_refresh.prior_media(anilist_session, "1") is None

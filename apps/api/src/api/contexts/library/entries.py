@@ -8,7 +8,8 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.contexts.identity.resolution import cluster_ids, resolve
+from api.contexts.identity.resolution import cluster_ids, is_public, resolve
+from api.contexts.presentation.published import collection_available
 from api.contexts.presentation.summary import entity_summary
 from api.db import fetch
 from api.shared.pagination import page_offset
@@ -303,6 +304,7 @@ async def patch_entry(
 
 REQUIRED = "entity_id and status are required."
 NOT_A_WORK = "A current Work entity is required."
+NOT_PUBLISHED = "This work can be collected after its merged metadata is published."
 
 
 async def create_entry(
@@ -318,16 +320,14 @@ async def create_entry(
         wanted = UUID(str(raw_id))
     except ValueError as error:
         raise ValueError({"entity_id": NOT_A_WORK}) from error
+    root = await resolve(session, wanted)
     rows = await fetch(
         session,
-        "SELECT id, kind, lifecycle FROM entity WHERE id = CAST(:id AS uuid)",
-        {"id": str(wanted)},
+        "SELECT id, audience FROM entity WHERE id = :id AND kind = 'work' AND lifecycle = 'active'"
+        " FOR NO KEY UPDATE",
+        {"id": root},
     )
-    if not rows:
-        raise ValueError({"entity_id": NOT_A_WORK})
-    root = await resolve(session, wanted) or wanted
-    resolved = [row for row in rows if row.id == root]
-    if not resolved or resolved[0].kind != "work" or resolved[0].lifecycle != "active":
+    if root is None or not rows or await resolve(session, wanted) != root:
         raise ValueError({"entity_id": NOT_A_WORK})
     cluster = await cluster_ids(session, root)
     existing = await fetch(
@@ -349,6 +349,14 @@ async def create_entry(
             )
         await session.commit()
         return await get_entry(session, user_id=user_id, entry_id=existing[0].id), False
+    if (
+        rows[0].audience == "adult"
+        or not await is_public(session, cluster)
+        or not await collection_available(
+            session, entity_id=root, members=[str(value) for value in cluster]
+        )
+    ):
+        raise ValueError({"entity_id": NOT_PUBLISHED})
     fields = {"user_id": user_id, "entity_id": root, **columns}
     names = ", ".join(fields)
     placeholders = ", ".join(f":{name}" for name in fields)

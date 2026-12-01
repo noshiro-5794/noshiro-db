@@ -108,6 +108,43 @@ def walk(
     )
 
 
+def revisit_frontier(
+    fetch: Callable[[int], Any], *, start: Frontier, window: int, max_misses: int
+) -> ProbeResult:
+    """Revisit the first unconfirmed IDs, then continue beyond the explored range."""
+    highest = max(start.highest_existing_id, start.seed)
+    if highest >= start.ceiling:
+        return walk(fetch, start=start, window=window, max_misses=max_misses)
+    recent = walk(
+        fetch,
+        start=Frontier(highest, highest, highest),
+        window=min(window, max_misses, start.ceiling - highest),
+        max_misses=max_misses,
+    )
+    remaining = window - recent.probed
+    if remaining <= 0 or recent.stopped_by in {"provider_error", "unexpected_error"}:
+        return ProbeResult(
+            recent.highest_existing_id,
+            start.ceiling,
+            recent.probed,
+            recent.misses,
+            recent.stopped_by,
+        )
+    distant = walk(
+        fetch,
+        start=Frontier(recent.highest_existing_id, start.ceiling, start.seed),
+        window=remaining,
+        max_misses=max_misses,
+    )
+    return ProbeResult(
+        distant.highest_existing_id,
+        distant.probed_to,
+        recent.probed + distant.probed,
+        distant.misses,
+        distant.stopped_by,
+    )
+
+
 async def highest_stored_id(
     session: AsyncSession, *, provider_slug: str, namespace_slug: str
 ) -> int:
@@ -167,7 +204,10 @@ async def probe_frontier(
     start = await read_frontier(
         session, provider_slug=provider_slug, namespace_slug=namespace_slug, seed=seed
     )
-    result = await asyncio.to_thread(walk, fetch, start=start, window=window, max_misses=max_misses)
+    probe = revisit_frontier if provider_slug == "mal" else walk
+    result = await asyncio.to_thread(
+        probe, fetch, start=start, window=window, max_misses=max_misses
+    )
     if (
         persist
         and result.probed

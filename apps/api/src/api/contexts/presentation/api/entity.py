@@ -50,6 +50,7 @@ class EntityDetailResponse(BaseModel):
     media: list[dict[str, Any]]
     names: list[dict[str, Any]]
     original_title: OriginalTitle | None
+    collection_available: bool
     display_fields: list[DisplayField]
     descriptions: list[dict[str, Any]]
     facts: list[dict[str, Any]]

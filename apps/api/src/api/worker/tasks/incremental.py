@@ -2,6 +2,7 @@
 
 import logging
 import os
+from collections import Counter
 from contextlib import suppress
 from typing import Any
 
@@ -76,6 +77,63 @@ async def own_job(session: AsyncSession, job_id: str | None, owner: str) -> None
         raise LeaseLost("Incremental sync job lease lost.")
 
 
+async def retry_older_items(
+    client: BangumiClient,
+    window: incremental.Window,
+    *,
+    job_id: str | None,
+    owner: str,
+    limit: int,
+) -> dict[str, int]:
+    """Revisit failed records behind the current window without moving its cursor."""
+    config = window.config
+    async with session_scope() as session:
+        await own_job(session, job_id, owner)
+        await incremental.owned(session, window)
+        identifiers = await incremental.due_errors(session, window, limit=limit)
+        policy = await fetch(
+            session, "SELECT storage_policy FROM provider WHERE slug='bangumi' AND is_enabled", {}
+        )
+    if not identifiers or not policy or policy[0].storage_policy == "forbidden":
+        return {}
+    client.forbid_storage(forbidden=False)
+    counts: Counter[str] = Counter()
+    for identifier in identifiers:
+        async with session_scope() as session:
+            await own_job(session, job_id, owner)
+            await incremental.owned(session, window)
+            if config.requires_subject and not await incremental.subject_exists(
+                session, identifier
+            ):
+                counts["waiting_for_subject"] += 1
+                continue
+        try:
+            payload = await fetch_archived(
+                session_scope, fetch_source, client, config.part, identifier
+            )
+            async with session_scope() as session:
+                await own_job(session, job_id, owner)
+                await incremental.owned(session, window)
+                await project(session, config.part, identifier, payload)
+                await incremental.clear_error(session, config.name, identifier)
+            counts["recovered"] += 1
+        except LeaseLost:
+            raise
+        except Exception as error:
+            missing = isinstance(error, ProviderError) and error.is_not_found
+            async with session_scope() as session:
+                await own_job(session, job_id, owner)
+                await incremental.owned(session, window)
+                if missing:
+                    await incremental.clear_error(session, config.name, identifier)
+                else:
+                    await incremental.record_error(session, config.name, identifier)
+            counts["not_found" if missing else "retry_later"] += 1
+            if isinstance(error, ProviderError) and error.status_code in {401, 403, 429}:
+                break
+    return dict(counts)
+
+
 async def sync_task(
     config: incremental.TaskConfig,
     batch_size: int,
@@ -132,6 +190,7 @@ async def sync_task(
                         await own_job(session, job_id, owner)
                         await incremental.owned(session, window)
                         await project(session, config.part, identifier, payload)
+                        await incremental.clear_error(session, config.name, identifier)
                         version = await incremental.advance(session, window, identifier)
                         await jobs.advance(
                             session,
@@ -164,6 +223,8 @@ async def sync_task(
                             },
                         )
                         await incremental.record_error(session, config.name, identifier)
+                    elif eligible:
+                        await incremental.clear_error(session, config.name, identifier)
                     version = await incremental.advance(session, window, last_synced)
                     await jobs.advance(
                         session,
@@ -193,6 +254,11 @@ async def sync_task(
                 1, int(os.environ.get("SYNC_INCREMENTAL_MAX_CONSECUTIVE_ERRORS", "20"))
             ):
                 raise RuntimeError("Too many consecutive incremental sync errors.")
+        recovered = await retry_older_items(
+            client, window, job_id=job_id, owner=owner, limit=min(20, batch_size)
+        )
+        if recovered:
+            result["recovery"] = recovered
         current = last_synced if result.get("frontier_reached") else window.end
         async with session_scope() as session:
             await own_job(session, job_id, owner)

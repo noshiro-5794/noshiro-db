@@ -32,6 +32,7 @@ const entityDetail = {
   names: [],
   descriptions: [],
   display_fields: [{ key: 'format', label: 'Format', values: ['TV'], provider: 'bangumi' }],
+  collection_available: true,
   facts: [],
   external_links: [],
   content_ratings: [],
@@ -478,6 +479,20 @@ test('public home opens the catalog and renders API data', async ({ page }) => {
   await expect(page.getByRole('heading', { level: 1 })).toHaveText(/20\d\d/u);
 });
 
+test('unpublished works stay readable with collection disabled', async ({ page }) => {
+  await page.route(`**/api/v1/index/entities/${subjectId}/`, (route) =>
+    fulfillApi(route, { ...entityDetail, collection_available: false }),
+  );
+  await page.goto(`/entities/${subjectId}`);
+
+  await expect(page.getByRole('heading', { name: subjectTitle, exact: true })).toBeVisible();
+  const mark = page.locator('#mark');
+  await expect(
+    mark.getByText('You can add this work to your library once its merged details are published.'),
+  ).toBeVisible();
+  await expect(mark.getByRole('link', { name: 'Log in' })).toHaveCount(0);
+});
+
 test('work details expose production credits beyond the former sidebar limit', async ({ page }) => {
   const fields = Array.from({ length: 20 }, (_, index) => {
     const number = String(index + 1);
@@ -523,6 +538,8 @@ test('work details load the published synopsis for the current interface languag
   });
   await page.goto(`/entities/${subjectId}`);
   await expect(page.locator('#description strong')).toHaveText('The journey continues.');
+  await expect(page.locator('#description').getByText('AI-generated · Unofficial synopsis')).toBeVisible();
+  await expect(page.locator('#description').getByRole('link')).toHaveCount(0);
 
   await page.evaluate(() => {
     Object.defineProperty(navigator, 'languages', { configurable: true, value: ['zh-CN'] });
@@ -530,6 +547,7 @@ test('work details load the published synopsis for the current interface languag
   });
 
   await expect(page.locator('#description strong')).toHaveText('旅程继续。');
+  await expect(page.locator('#description').getByText('AI 生成 · 非官方简介')).toBeVisible();
   await expect(page.locator('#description p')).toHaveText(['旅程继续。', '同伴们向北出发。']);
 });
 

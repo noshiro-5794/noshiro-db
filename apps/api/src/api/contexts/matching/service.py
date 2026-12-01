@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
-import json
 from time import monotonic
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.config import settings
 from api.contexts.index import resolution
-from api.contexts.matching.domain import MatchProposal, bind_allowed, structured_sides
+from api.contexts.matching.distinct_works import explicitly_distinct
+from api.contexts.matching.domain import MatchProposal, bind_allowed
 from api.contexts.matching.prompt import PROMPT_VERSION, SYSTEM_PROMPT
 from api.db import fetch
-from api.shared.ai import complete_json
-from api.shared.inference import fail_run, optional_number, start_run
+from api.shared.ai import AIError, complete_json
+from api.shared.ai_availability import provider_available
+from api.shared.inference import create_run, fail_run, payload_hash, store_result
+from api.worker.candidates import ProviderCandidateService
 from api.worker.session import session_scope
 
 USE_CASE = "entity_matching"
@@ -51,6 +54,26 @@ async def finish_proposal(
     )
 
 
+async def automatic_policy_ready(session: AsyncSession, policy: Any, version: str) -> bool:
+    if not policy.is_enabled or policy.shadow_mode or policy.policy_version != version:
+        return False
+    rows = await fetch(
+        session,
+        """
+        SELECT sample_count, precision, passed FROM ai_evaluation_run
+        WHERE use_case = :use_case AND policy_version = :version
+        ORDER BY created_at DESC, id DESC LIMIT 1
+        """,
+        {"use_case": USE_CASE, "version": version},
+    )
+    return bool(
+        rows
+        and rows[0].passed
+        and rows[0].sample_count > 0
+        and rows[0].precision >= policy.required_evaluation_precision
+    )
+
+
 async def apply_policy(
     session: AsyncSession,
     candidate: Any,
@@ -64,26 +87,7 @@ async def apply_policy(
             session, proposal_id, "abstained", "Candidate was already decided by another run."
         )
         return
-    ready = False
-    if (
-        policy.is_enabled
-        and not policy.shadow_mode
-        and policy.policy_version == candidate.policy_version
-    ):
-        rows = await fetch(
-            session,
-            """
-            SELECT sample_count, precision FROM ai_evaluation_run
-            WHERE use_case = :use_case AND policy_version = :version AND passed
-            ORDER BY created_at DESC LIMIT 1
-        """,
-            {"use_case": USE_CASE, "version": policy.policy_version},
-        )
-        ready = bool(
-            rows
-            and rows[0].sample_count > 0
-            and rows[0].precision >= policy.required_evaluation_precision
-        )
+    ready = await automatic_policy_ready(session, policy, candidate.policy_version)
     if not ready:
         await fetch(
             session,
@@ -129,8 +133,12 @@ async def apply_policy(
         right_types={row.work_type for row in types if row.entity_id in right},
         library_conflict=bool(conflicts),
     )
+    distinct = allowed and await explicitly_distinct(session, left=left, right=right)
+    allowed = allowed and not distinct
     reason = (
-        "Passed calibrated conservative auto-bind gate."
+        "Current catalogue relationships identify the entries as distinct works."
+        if distinct
+        else "Passed calibrated conservative auto-bind gate."
         if allowed
         else "Conservative policy abstained because one or more bind gates failed."
     )
@@ -144,100 +152,212 @@ async def apply_policy(
     )
 
 
-async def evaluate(candidate_id: str) -> str:
-    run_id: UUID | None = None
+async def locked_candidate(session: AsyncSession, candidate_id: UUID) -> Any:
+    rows = await fetch(
+        session, "SELECT * FROM match_candidate WHERE id=:id FOR UPDATE", {"id": candidate_id}
+    )
+    if not rows:
+        raise resolution.CandidateNotFound(str(candidate_id))
+    return rows[0]
+
+
+async def sources_allow_ai(session: AsyncSession, candidate: Any) -> bool:
+    sources = await fetch(
+        session,
+        """
+        SELECT count(DISTINCT e.entity_id)=2
+               AND bool_and(p.ai_usage_policy='allowed' AND p.is_enabled) AS permitted
+        FROM entity_representation e
+        JOIN provider_record r ON r.id=e.provider_record_id AND r.status='active'
+        JOIN provider_namespace n ON n.id=r.namespace_id
+        JOIN provider p ON p.id=n.provider_id
+        WHERE e.entity_id=ANY(:ids) AND e.is_active
+        """,
+        {"ids": [candidate.left_entity_id, candidate.right_entity_id]},
+    )
+    return bool(sources[0].permitted)
+
+
+async def current_work_attributes(
+    session: AsyncSession, identifiers: list[str]
+) -> dict[str, dict[str, Any]]:
+    return await ProviderCandidateService(session)._attributes_for_entities(identifiers)
+
+
+async def matching_input(
+    session: AsyncSession,
+    candidate: Any,
+    *,
+    attributes: dict[str, dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], int]:
+    rows = await fetch(
+        session,
+        """
+        SELECT evidence_type,value,weight FROM match_evidence evidence
+        WHERE candidate_id=:id AND (
+            evidence.observation_id IS NULL OR EXISTS (
+                SELECT 1 FROM provider_current_observation current
+                JOIN provider_record record ON record.id=current.provider_record_id
+                WHERE current.observation_id=evidence.observation_id AND record.status='active'
+            )
+        ) ORDER BY evidence_type,id
+        """,
+        {"id": candidate.id},
+    )
+    evidence = [
+        {"evidence_type": row.evidence_type, "value": row.value, "weight": str(row.weight)}
+        for row in rows
+    ]
+    left_id, right_id = str(candidate.left_entity_id), str(candidate.right_entity_id)
+    if attributes is None:
+        attributes = await current_work_attributes(session, [left_id, right_id])
+    left, right = attributes[left_id], attributes[right_id]
+    comparison, current_conflicts = ProviderCandidateService._compare(source=left, target=right)
+    hard_conflicts = list(candidate.hard_conflicts)
+    hard_conflicts.extend(
+        conflict for conflict in current_conflicts if conflict not in hard_conflicts
+    )
+    return {
+        "left_entity_id": left_id,
+        "right_entity_id": right_id,
+        "resolver_score": str(candidate.score),
+        "runner_up_margin": str(candidate.runner_up_margin),
+        "hard_conflicts": hard_conflicts,
+        "left_work": left,
+        "right_work": right,
+        "comparison": comparison,
+        "evidence": [
+            item
+            for item in evidence
+            if item["evidence_type"] not in {"work_attributes", "title_similarity"}
+        ],
+    }, len({row["evidence_type"] for row in evidence})
+
+
+async def save_proposal(
+    session: AsyncSession,
+    candidate: Any,
+    run_id: UUID,
+    proposal: MatchProposal,
+    evidence_types: int,
+    *,
+    shadow_only: bool = False,
+) -> str:
+    rows = await fetch(
+        session,
+        """
+        INSERT INTO ai_proposal (id,run_id,match_candidate_id,proposal_type,
+          payload,confidence,status,policy_reason,created_at)
+        VALUES (gen_random_uuid(),:run,:candidate,:type,CAST(:payload AS jsonb),
+          :confidence,'pending',:reason,clock_timestamp()) RETURNING id
+        """,
+        {
+            "run": run_id,
+            "candidate": candidate.id,
+            "type": USE_CASE,
+            "payload": proposal.model_dump_json(),
+            "confidence": proposal.confidence,
+            "reason": "Shadow review of catalogue backfill." if shadow_only else "",
+        },
+    )
+    proposal_id = rows[0].id
+    if not shadow_only:
+        policy = await policy_for(session, candidate.policy_version)
+        await apply_policy(session, candidate, policy, proposal, proposal_id, evidence_types)
+    return str(proposal_id)
+
+
+async def evaluate(candidate_id: str, *, shadow_only: bool = False) -> str | None:
+    identifier = UUID(candidate_id)
+    async with session_scope() as session:
+        candidate = await locked_candidate(session, identifier)
+        if candidate.status != "pending":
+            rows = await fetch(
+                session,
+                """
+                SELECT p.id FROM ai_proposal p JOIN ai_run r ON r.id=p.run_id
+                WHERE p.match_candidate_id=:id AND p.proposal_type=:use_case
+                  AND r.status='succeeded'
+                ORDER BY p.created_at DESC,p.id DESC LIMIT 1
+                """,
+                {"id": identifier, "use_case": USE_CASE},
+            )
+            return str(rows[0].id) if rows else None
+        if not await sources_allow_ai(session, candidate):
+            return None
+        payload, evidence_types = await matching_input(session, candidate)
+        if payload["hard_conflicts"]:
+            return None
+        digest = payload_hash(payload)
+        cached = await fetch(
+            session,
+            """
+            SELECT r.id,r.status,r.output,p.id AS proposal_id
+            FROM ai_run r LEFT JOIN ai_proposal p ON p.run_id=r.id
+              AND p.match_candidate_id=:id AND p.proposal_type=:use_case AND p.status='pending'
+            WHERE r.input_hash=:hash AND r.prompt_version=:prompt AND r.model=:model
+              AND r.use_case=:use_case AND r.input_metadata->>'candidate_id'=:candidate
+              AND (r.status='succeeded'
+                OR (r.status='running' AND r.created_at>clock_timestamp()-interval '15 minutes'))
+            ORDER BY (r.status='succeeded') DESC,(p.id IS NOT NULL) DESC,r.created_at DESC
+            LIMIT 1
+            """,
+            {
+                "id": identifier,
+                "candidate": candidate_id,
+                "hash": digest,
+                "use_case": USE_CASE,
+                "prompt": PROMPT_VERSION,
+                "model": settings.ai_model,
+            },
+        )
+        if cached:
+            current = cached[0]
+            if current.proposal_id is not None:
+                return str(current.proposal_id)
+            if current.status == "succeeded":
+                return await save_proposal(
+                    session,
+                    candidate,
+                    current.id,
+                    MatchProposal.model_validate(current.output),
+                    evidence_types,
+                    shadow_only=shadow_only,
+                )
+            return None
+        run_id = await create_run(
+            session,
+            payload=payload,
+            use_case=USE_CASE,
+            prompt_version=PROMPT_VERSION,
+            metadata={"candidate_id": candidate_id, "shadow_review": shadow_only},
+        )
+
+    usage: dict[str, Any] = {}
     try:
+        if not await provider_available():
+            raise AIError("AI provider is in account-failure cooldown")
+        started = monotonic()
+        raw, usage = await complete_json(
+            system=SYSTEM_PROMPT, payload=payload, disable_reasoning=True
+        )
+        proposal = MatchProposal.model_validate(raw)
+        latency = max(0, int((monotonic() - started) * 1000))
         async with session_scope() as session:
-            rows = await fetch(
-                session,
-                "SELECT * FROM match_candidate WHERE id = :id FOR UPDATE",
-                {"id": UUID(candidate_id)},
+            candidate = await locked_candidate(session, identifier)
+            current_payload, evidence_types = await matching_input(session, candidate)
+            await store_result(
+                session, run_id, proposal.model_dump(mode="json"), usage, latency_ms=latency
             )
-            if not rows:
-                raise resolution.CandidateNotFound(candidate_id)
-            candidate = rows[0]
-            policy = await policy_for(session, candidate.policy_version)
-            rows = await fetch(
-                session,
-                """
-                SELECT evidence_type, value, weight FROM match_evidence
-                WHERE candidate_id = :id ORDER BY evidence_type
-            """,
-                {"id": candidate.id},
+            if (
+                candidate.status != "pending"
+                or payload_hash(current_payload) != digest
+                or not await sources_allow_ai(session, candidate)
+            ):
+                return None
+            return await save_proposal(
+                session, candidate, run_id, proposal, evidence_types, shadow_only=shadow_only
             )
-            evidence = [
-                {"evidence_type": row.evidence_type, "value": row.value, "weight": str(row.weight)}
-                for row in rows
-            ]
-            sides = structured_sides(candidate.left_entity_id, evidence)
-            payload = {
-                "left_entity_id": str(candidate.left_entity_id),
-                "right_entity_id": str(candidate.right_entity_id),
-                "resolver_score": str(candidate.score),
-                "runner_up_margin": str(candidate.runner_up_margin),
-                "hard_conflicts": candidate.hard_conflicts,
-                "left_work": sides.get("left"),
-                "right_work": sides.get("right"),
-                "comparison": sides.get("comparison"),
-                "evidence": evidence,
-            }
-            run_id = await start_run(
-                payload=payload,
-                use_case=USE_CASE,
-                prompt_version=PROMPT_VERSION,
-                metadata={"candidate_id": str(candidate.id)},
-            )
-            started = monotonic()
-            raw, usage = await complete_json(system=SYSTEM_PROMPT, payload=payload)
-            proposal = MatchProposal.model_validate(raw)
-            output = proposal.model_dump(mode="json")
-            await fetch(
-                session,
-                """
-                UPDATE ai_run SET status = 'succeeded', output = CAST(:output AS jsonb),
-                  input_tokens = :input, output_tokens = :output_tokens, cost = :cost,
-                  latency_ms = :latency, finished_at = now() WHERE id = :id RETURNING id
-            """,
-                {
-                    "id": run_id,
-                    "output": json.dumps(output),
-                    "input": optional_number(
-                        usage.get("input_tokens", usage.get("prompt_tokens")), integer=True
-                    ),
-                    "output_tokens": optional_number(
-                        usage.get("output_tokens", usage.get("completion_tokens")), integer=True
-                    ),
-                    "cost": optional_number(usage.get("cost")),
-                    "latency": max(0, int((monotonic() - started) * 1000)),
-                },
-            )
-            proposals = await fetch(
-                session,
-                """
-                INSERT INTO ai_proposal (id, run_id, match_candidate_id, proposal_type,
-                  payload, confidence, status, policy_reason, created_at)
-                VALUES (gen_random_uuid(), :run, :candidate, :type, CAST(:payload AS jsonb),
-                  :confidence, 'pending', '', now()) RETURNING id
-            """,
-                {
-                    "run": run_id,
-                    "candidate": candidate.id,
-                    "type": USE_CASE,
-                    "payload": json.dumps(output),
-                    "confidence": proposal.confidence,
-                },
-            )
-            proposal_id = proposals[0].id
-            await apply_policy(
-                session,
-                candidate,
-                policy,
-                proposal,
-                proposal_id,
-                len({row["evidence_type"] for row in evidence}),
-            )
-            return str(proposal_id)
     except Exception as error:
-        if run_id is not None:
-            await fail_run(run_id, error)
+        await fail_run(run_id, error, usage=usage)
         raise

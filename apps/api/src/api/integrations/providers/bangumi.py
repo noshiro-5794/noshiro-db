@@ -17,7 +17,7 @@ from typing import Any
 
 import httpx
 
-from api.integrations.providers.errors import ProviderError
+from api.integrations.providers.errors import ProviderError, ProviderRecordRedirected
 from api.integrations.providers.http import client as build_client
 from api.integrations.providers.http import send
 
@@ -71,7 +71,30 @@ class BangumiClient:
         return data
 
     def _entity(self, namespace: str, identifier: int) -> dict[str, Any]:
-        data = self._request("GET", f"/v0/{namespace}s/{int(identifier)}")
+        path = f"/v0/{namespace}s/{int(identifier)}"
+
+        def check_redirect(response: httpx.Response, data: Any) -> None:
+            if not response.history or not isinstance(data, dict):
+                return
+            first = response.history[0]
+            target = data.get("id")
+            if (
+                type(target) is not int
+                or target <= 0
+                or target == identifier
+                or first.request.url.path != path
+                or response.url.path != f"/v0/{namespace}s/{target}"
+            ):
+                return
+            origin = first.request.url
+            if all(
+                (hop.url.scheme, hop.url.host, hop.url.port)
+                == (origin.scheme, origin.host, origin.port)
+                for hop in (*response.history, response)
+            ):
+                raise ProviderRecordRedirected(identifier, target, status_code=first.status_code)
+
+        data = self._request("GET", path, validate_response=check_redirect)
         if not isinstance(data, dict):
             raise ProviderError(f"Bangumi {namespace} {identifier} was not an object.")
         if data.get("id") != identifier:

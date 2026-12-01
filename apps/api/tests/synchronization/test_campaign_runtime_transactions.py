@@ -260,19 +260,21 @@ async def test_shadow_and_assisted_ai_phases_finish_one_durable_run(runtime, mon
             )
         ),
     )
-    monkeypatch.setattr(metadata_agent, "complete_json", AsyncMock(return_value=({}, {})))
+    completion = AsyncMock(return_value=({}, {}))
+    monkeypatch.setattr(metadata_agent, "complete_json", completion)
     outcome = await campaign_tasks.execute(str(identifier), max_items=None, owner="worker")
     assert outcome.result["status"] == "completed"
     row = await campaigns.get_campaign(session, identifier)
-    assert row.parameters["enrichment"]["drafts"] == 1
+    assert row.parameters["enrichment"] == {"drafts": 0, "abstained": 0, "skipped": 1}
     assert row.quality_report["ai_claims_pending_review"] == 1
     assert (
         await fetch(session, "SELECT status FROM agent_run WHERE id=:id", {"id": row.agent_run_id})
     )[0].status == "succeeded"
-    assert (await fetch(session, "SELECT count(*) AS n FROM ai_run", {}))[0].n == 2
-    assert (await fetch(session, "SELECT state FROM entity_metadata_revision", {}))[
+    assert (await fetch(session, "SELECT count(*) AS n FROM ai_run", {}))[0].n == 1
+    assert (await fetch(session, "SELECT count(*) AS n FROM entity_metadata_revision", {}))[
         0
-    ].state == "draft"
+    ].n == 0
+    completion.assert_not_awaited()
     assert (await fetch(session, "SELECT count(*) AS n FROM entity_name", {}))[0].n == 1
 
 

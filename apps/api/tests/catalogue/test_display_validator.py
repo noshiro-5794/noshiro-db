@@ -69,6 +69,34 @@ def test_description_may_not_introduce_a_number() -> None:
     assert any("no fact supports" in error for error in errors)
 
 
+def test_known_title_and_width_changes_preserve_grounded_numbers() -> None:
+    data = bundle()
+    data["names"][0]["text"] = "Persona 5"
+    proposal = DisplayProposal(
+        title_name_id=1,
+        description_text="Persona \uff15 spans \uff12\uff16 episodes.",
+        description_source_ids=[10],
+        is_machine_generated=True,
+    )
+    assert validate(data, proposal) == []
+
+    proposal.description_text = "Persona 5 spans 5 episodes."
+    assert validate(data, proposal) == ["description states numbers no fact supports: ['5']"]
+
+
+def test_model_cannot_republish_source_synopsis_verbatim() -> None:
+    data = bundle()
+    source = "A young navigator seeks a missing relative on an unmapped island."
+    data["descriptions"][0]["text"] = source
+    proposal = DisplayProposal(
+        title_name_id=1,
+        description_text="**" + source + "**",
+        description_source_ids=[10],
+        is_machine_generated=True,
+    )
+    assert "description reproduces a source synopsis" in validate(data, proposal)
+
+
 def test_unknown_cover_is_rejected() -> None:
     errors = validate(bundle(), DisplayProposal(title_name_id=1, cover_asset_id=None))
     assert errors == []

@@ -1,13 +1,4 @@
-"""Which MAL records have an official AniList twin, and can be bound.
-
-The reconciliation has two halves. This module implements the **discovery** half only:
-walk the active MAL representations in id order, resolve them through the redirect graph,
-and look up the AniList entity that carries the matching ``anilist-id-mal`` fact. It writes
-nothing, so it can be compared against the Django service on a live database.
-
-The binding half (candidates, decisions, merges) is deliberately absent until the
-discovery half matches, because a mismatch there would silently merge the wrong pairs.
-"""
+"""Reconcile active MyAnimeList and AniList works linked by a current source ID."""
 
 from __future__ import annotations
 
@@ -17,6 +8,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.contexts.matching.distinct_works import anime_coverage_conflict, explicitly_distinct
 from api.db import fetch
 
 ANILIST_ID_MAL_PREDICATE = "anilist-id-mal"
@@ -94,7 +86,17 @@ async def anilist_entities_for_mal_id(session: AsyncSession, mal_id: int) -> lis
         JOIN predicate AS p ON p.id = f.predicate_id
         JOIN entity AS e ON e.id = f.entity_id
         WHERE p.slug = :predicate AND f.value = CAST(:mal AS jsonb)
-          AND e.kind = 'work' AND e.lifecycle = 'active'
+          AND f.status <> 'rejected' AND e.kind = 'work' AND e.lifecycle = 'active'
+          AND EXISTS (
+              SELECT 1 FROM fact_evidence evidence
+              JOIN provider_current_observation current
+                ON current.observation_id=evidence.observation_id
+              JOIN provider_record record ON record.id=current.provider_record_id
+              JOIN provider_namespace namespace ON namespace.id=record.namespace_id
+              JOIN provider provider ON provider.id=namespace.provider_id
+              WHERE evidence.fact_id=f.id AND record.status='active'
+                AND namespace.slug='anime' AND provider.slug='anilist'
+          )
         ORDER BY e.id
         """,
         {"predicate": ANILIST_ID_MAL_PREDICATE, "mal": str(mal_id)},
@@ -117,13 +119,15 @@ async def discover(session: AsyncSession, *, limit: int | None = None) -> Discov
             mal_id = int(row.external_id)
         except (TypeError, ValueError):
             continue
-        for anilist in await anilist_entities_for_mal_id(session, mal_id):
-            result.anilist_matches += 1
-            root_id = resolve_with(redirects, anilist.id)
-            if root_id == row.entity_id:
-                result.skipped_redirected += 1
-                continue
-            result.pairs.append((row.entity_id, root_id, mal_id))
+        matches = await anilist_entities_for_mal_id(session, mal_id)
+        result.anilist_matches += len(matches)
+        if len(matches) != 1:
+            continue
+        anilist = matches[0].id
+        if resolve_with(redirects, anilist) == row.entity_id:
+            result.skipped_redirected += 1
+            continue
+        result.pairs.append((row.entity_id, anilist, mal_id))
     return result
 
 
@@ -141,28 +145,23 @@ async def _work_types(session: AsyncSession, ids: list[Any]) -> set[str]:
     return {row.work_type for row in rows}
 
 
-async def _premieres_conflict(session: AsyncSession, left: Any, right: Any) -> bool:
-    """A remake is not a duplicate: the same title a generation apart is a new work."""
-    rows = await fetch(
-        session,
-        """
-        SELECT premiered_on FROM anime_profile
-        WHERE work_id = ANY(:ids) AND premiered_on IS NOT NULL
-        ORDER BY premiered_on
-        """,
-        {"ids": [left, right]},
-    )
-    if len(rows) < 2:
-        return False
-    gap: int = abs(rows[0].premiered_on.year - rows[1].premiered_on.year)
-    return gap > 1
-
-
 async def _outcome(session: AsyncSession, left: Any, right: Any) -> str:
+    from api.contexts.index import resolution
+
     types = await _work_types(session, [left, right])
     if types - {"anime"}:
         return ABSTAIN
-    if await _premieres_conflict(session, left, right):
+    if await anime_coverage_conflict(session, left=left, right=right):
+        return ABSTAIN
+    left_root, right_root = (
+        await resolution.resolve(session, left),
+        await resolution.resolve(session, right),
+    )
+    if left_root == right_root or await explicitly_distinct(
+        session,
+        left=await resolution.cluster_ids(session, left_root),
+        right=await resolution.cluster_ids(session, right_root),
+    ):
         return ABSTAIN
     return BIND
 

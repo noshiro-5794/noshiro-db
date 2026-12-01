@@ -193,6 +193,8 @@ async def enrich_item(campaign_id: UUID, item: Any, owner: str) -> dict[str, int
         target = await source_target(session, campaign, item)
         if target is None:
             return {"skipped": 1}
+        if not await metadata_harness.ready_for_automatic_generation(session, target.entity_id):
+            return {"skipped": 1}
         params = campaign.parameters or {}
         languages = params.get("enrich_languages") or os.environ.get(
             "AI_ENRICH_LANGUAGES", "zh-Hans,ja,en"
@@ -207,7 +209,7 @@ async def enrich_item(campaign_id: UUID, item: Any, owner: str) -> dict[str, int
             outcome = await metadata_harness.generate(
                 entity_id=target.entity_id, language=language, run_id=run_id, before_write=guard
             )
-            counts[outcome] += 1
+            counts["abstained" if outcome == "rejected" else outcome] += 1
     return counts
 
 
@@ -251,7 +253,10 @@ async def run_phase(campaign_id: UUID, owner: str, phase: str, *, deadline: floa
             if not await normalize_item(campaign_id, item, owner, deadline):
                 return False
         else:
-            result = await enrich_item(campaign_id, item, owner)
+            try:
+                result = await enrich_item(campaign_id, item, owner)
+            except metadata_harness.MetadataInProgress:
+                return False
         async with session_scope() as session:
             campaign = await campaigns.owned(
                 session, campaign_id, owner, phase=phase, allow_paused=True

@@ -9,6 +9,7 @@ address.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -45,6 +46,7 @@ def send(
     path: str,
     *,
     provider: str,
+    validate_response: Callable[[httpx.Response, Any], None] | None = None,
     **kwargs: Any,
 ) -> Any:
     """Perform one request and translate every failure into a ProviderError.
@@ -72,12 +74,15 @@ def send(
             error_code="transport_error",
         ) from error
     try:
-        return decode_response(provider, response)
+        data = decode_response(provider, response)
     except (json.JSONDecodeError, ValueError) as error:
         raise ProviderError(
             f"{provider} {path} returned invalid JSON.",
             error_code="invalid_json",
         ) from error
+    if validate_response is not None:
+        validate_response(response, data)
+    return data
 
 
 __all__ = ["client", "send", "should_proxy"]

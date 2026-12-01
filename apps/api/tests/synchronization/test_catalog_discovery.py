@@ -7,7 +7,7 @@ import pytest
 
 from api.contexts.synchronization import discovery
 from api.integrations.providers.anilist import AniListClient
-from api.integrations.providers.catalog import CatalogPage
+from api.integrations.providers.catalog import CatalogPage, DeltaPage
 from api.integrations.providers.errors import ProviderError
 from api.integrations.providers.vndb import VNDBClient
 
@@ -140,6 +140,58 @@ async def test_numeric_walk_uses_persisted_frontier(monkeypatch):
     )
     page = await discovery.discover_page(object(), "mal", cursor="14", page_size=5)
     assert page == CatalogPage(("14", "15"), None, 15)
+
+
+def test_anilist_id_delta_keeps_the_ceiling_when_resuming_sparse_windows():
+    replies = iter(
+        [
+            {"Page": {"media": [{"id": 110}]}},
+            {"Page": {"media": [{"id": 102}], "pageInfo": {"hasNextPage": False}}},
+            {"Page": {"media": [], "pageInfo": {"hasNextPage": False}}},
+        ]
+    )
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content)["variables"])
+        return httpx.Response(200, json={"data": next(replies)})
+
+    with httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="https://provider.test"
+    ) as http:
+        client = AniListClient(http=http)
+        first = client.discover_new_anime_ids(watermark="100", page_size=4)
+        second = client.discover_new_anime_ids(
+            watermark="100", cursor=first.next_cursor, page_size=4
+        )
+    assert first == DeltaPage(("102",), "104:110", "104")
+    assert second == DeltaPage((), "108:110", "108")
+    assert requests == [
+        {},
+        {"ids": [101, 102, 103, 104], "count": 4},
+        {"ids": [105, 106, 107, 108], "count": 4},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_mal_id_delta_uses_confirmed_ceiling_and_skips_mapped_ids(monkeypatch):
+    monkeypatch.setattr(discovery, "highest_stored_id", AsyncMock(return_value=12))
+    monkeypatch.setattr(
+        discovery,
+        "read_frontier",
+        AsyncMock(return_value=SimpleNamespace(highest_existing_id=15, probed_to=40)),
+    )
+    monkeypatch.setattr(
+        discovery, "fetch", AsyncMock(return_value=[SimpleNamespace(external_id="12")])
+    )
+    first = await discovery.discover_new_anime_ids(
+        object(), "mal", watermark="10", cursor=None, page_size=4
+    )
+    second = await discovery.discover_new_anime_ids(
+        object(), "mal", watermark="10", cursor=first.next_cursor, page_size=4
+    )
+    assert first == DeltaPage(("11", "13", "14"), "14:15", "14")
+    assert second == DeltaPage(("15",), None, "15")
 
 
 def test_exhausted_graphql_rate_limit_remains_retryable_by_campaign():

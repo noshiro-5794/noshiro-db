@@ -9,9 +9,75 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.db import fetch
 from api.integrations.providers.anilist import AniListClient
-from api.integrations.providers.catalog import CatalogPage, DeltaPage
+from api.integrations.providers.catalog import CatalogPage, DeltaPage, IdWindow
 from api.integrations.providers.vndb import VNDBClient
 from api.worker.frontier import highest_stored_id, read_frontier
+
+
+async def discover_new_anime_ids(
+    session: AsyncSession,
+    provider: str,
+    *,
+    watermark: str,
+    cursor: str | None,
+    page_size: int,
+) -> DeltaPage:
+    if provider == "mal":
+        ceiling = 0
+        if cursor is None:
+            seed = await highest_stored_id(session, provider_slug=provider, namespace_slug="anime")
+            frontier = await read_frontier(
+                session, provider_slug=provider, namespace_slug="anime", seed=seed
+            )
+            ceiling = max(seed, frontier.highest_existing_id)
+        window = IdWindow.open(watermark=watermark, cursor=cursor, ceiling=ceiling, size=page_size)
+        page = window.page(tuple(map(str, window.ids)))
+    elif provider == "anilist":
+        policy = await fetch(
+            session,
+            "SELECT storage_policy FROM provider WHERE slug=:slug",
+            {
+                "slug": provider,
+            },
+        )
+        client = AniListClient()
+        client.forbid_storage(forbidden=bool(policy and policy[0].storage_policy == "forbidden"))
+        try:
+            page = await asyncio.to_thread(
+                client.discover_new_anime_ids,
+                watermark=watermark,
+                cursor=cursor,
+                page_size=page_size,
+            )
+        finally:
+            client.close()
+    else:
+        raise ValueError("Unsupported incremental anime source.")
+    if not page.external_ids:
+        return page
+    mapped = await fetch(
+        session,
+        """
+        SELECT DISTINCT r.external_id
+        FROM provider_record r
+        JOIN provider_namespace n ON n.id=r.namespace_id AND n.slug='anime'
+        JOIN provider p ON p.id=n.provider_id AND p.slug=:provider
+        JOIN entity_representation e ON e.provider_record_id=r.id AND e.is_active
+        JOIN provider_current_observation current
+          ON current.provider_record_id=r.id AND current.schema_name='index.work'
+        JOIN provider_observation o ON o.id=current.observation_id
+        JOIN mapping_run m ON m.id=o.mapping_run_id
+          AND m.mapper_version ~ '^(anilist-media|mal-anime)-v[0-9]+$'
+        WHERE r.status='active' AND r.external_id=ANY(CAST(:ids AS text[]))
+        """,
+        {"provider": provider, "ids": list(page.external_ids)},
+    )
+    known = {row.external_id for row in mapped}
+    return DeltaPage(
+        tuple(identifier for identifier in page.external_ids if identifier not in known),
+        page.next_cursor,
+        page.watermark,
+    )
 
 
 async def numeric_page(

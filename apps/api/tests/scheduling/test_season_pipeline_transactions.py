@@ -23,6 +23,7 @@ async def season_runtime(sources, monkeypatch):
     anilist.fetch_airing_page.return_value = {
         "media": [{"id": 1, "status": "RELEASING", "format": "TV", "title": {"native": "Anime"}}]
     }
+    anilist.fetch_season_page.return_value = anilist.fetch_airing_page.return_value
     mal.fetch_season.return_value = {
         "data": [
             {
@@ -43,13 +44,16 @@ async def season_runtime(sources, monkeypatch):
 async def test_season_pipeline_promotes_sources_and_deduplicates_evaluation_dispatch(
     season_runtime,
 ):
-    session, _, _, generated, sender = season_runtime
+    session, anilist, _, generated, sender = season_runtime
     result = await season_tasks.season_pipeline(evaluate=True)
     assert result["overall"] == "succeeded"
     assert result["anilist_imported"] == 1
     assert result["mal"]["imported_entities"] == 1
     assert result["ai_evaluations_dispatched"] == 1
     assert result["board"]["status"] == "succeeded"
+    anilist.fetch_season_page.assert_called_once_with(
+        season="FALL", season_year=2026, cursor="1", page_size=50
+    )
     sender.assert_awaited_once()
     assert generated.await_count == 2
     assert (await fetch(session, "SELECT count(*) AS n FROM work", {}))[0].n == 2
@@ -107,15 +111,19 @@ async def test_rollover_prefetch_keeps_active_board_until_grace_then_retires_old
 ):
     from unittest.mock import Mock
 
-    from api.worker import airing_daily, season_sources
+    from api.worker import season_sources
 
     session, _, _, _, _ = season_runtime
     old = await board_projection.rebuild(session, now=datetime(2026, 9, 20, tzinfo=UTC))
-    await airing_daily.start_window(
-        session, shard="airing_daily:2026-09-20:2026Q3", total_count=3, batch_size=1
-    )
-    await airing_daily.start_window(
-        session, shard="airing_daily:2026-10-04:2026Q4", total_count=3, batch_size=1
+    await fetch(
+        session,
+        """
+        INSERT INTO sync_state (task_name,shard,current_id,end_id,status,fail_count,updated_at)
+        VALUES ('airing_daily','airing_daily:2026-09-20:2026Q3',0,0,'running',0,now()),
+               ('airing_daily','airing_daily:2026-10-04:2026Q4',0,0,'running',0,now())
+        RETURNING id
+        """,
+        {},
     )
     client = Mock()
     client.fetch_calendar.return_value = [{"weekday": {"id": 1}, "items": [{"id": 100}]}]

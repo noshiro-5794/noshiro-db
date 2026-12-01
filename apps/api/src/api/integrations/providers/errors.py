@@ -36,8 +36,20 @@ class ProviderError(RuntimeError):
         if self.is_not_found:
             return False
         if self.status_code is None:
-            return self.error_code in {"transport_error", "invalid_json"}
+            return self.error_code in {"transport_error", "invalid_json", "incomplete_collection"}
         return self.status_code == 429 or self.status_code >= 500
+
+
+class ProviderRecordRedirected(ProviderError):
+    """The provider served a different record through an attested redirect."""
+
+    def __init__(self, original_id: int, target_id: int, *, status_code: int) -> None:
+        super().__init__(
+            f"Source record {original_id} redirects to {target_id}.",
+            status_code=status_code,
+            error_code="record_redirected",
+        )
+        self.target_id = target_id
 
 
 def retry_after_seconds(headers: object) -> float | None:
@@ -51,4 +63,4 @@ def retry_after_seconds(headers: object) -> float | None:
         return None
 
 
-__all__ = ["ProviderError", "retry_after_seconds"]
+__all__ = ["ProviderError", "ProviderRecordRedirected", "retry_after_seconds"]

@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.contexts.identity.work_families import BINDABLE
+from api.contexts.synchronization.catalogue_changes import identity_changed
 from api.db import fetch
 
 MAX_REDIRECT_DEPTH = 32
@@ -227,6 +228,8 @@ async def merge(
         {"source": source.id},
     )
     await rebuild_entity(session, target.id)
+    if target.kind == "work":
+        await identity_changed(session, [target.id], event_id=event_id)
     return event_id
 
 
@@ -278,6 +281,7 @@ async def split(session: AsyncSession, *, merge_event_id: Any, reason: str) -> A
     )
     await rebuild_entity(session, source)
     await rebuild_entity(session, target)
+    await identity_changed(session, [source, await resolve(session, target)], event_id=result[0].id)
     return result[0].id
 
 

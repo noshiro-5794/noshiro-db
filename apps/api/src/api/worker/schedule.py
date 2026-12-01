@@ -18,12 +18,43 @@ def periodic_tasks(config: Settings = settings) -> dict[str, Any]:
         "daily-airing-refresh": {
             "task": "apps.sync.tasks.airing.run_airing_daily_task",
             "schedule": crontab(minute="*/15"),
+            "options": {"expires": 900},
+        },
+        "quarter-cover-refresh": {
+            "task": "apps.sync.tasks.season.refresh_covers_task",
+            "schedule": crontab(minute="*/20"),
         },
         "daily-incremental-sync": {
             "task": "apps.sync.tasks.incremental.run_incremental_sync_task",
             "schedule": crontab(
                 hour=config.sync_incremental_cron_hour, minute=config.sync_incremental_cron_minute
             ),
+        },
+        "catalogue-work-changes": {
+            "task": "apps.ai.tasks.process_catalogue_changes_task",
+            "schedule": crontab(),
+            "kwargs": {"phase": "match"},
+            "options": {"expires": 60},
+        },
+        "catalogue-display-publication": {
+            "task": "apps.ai.tasks.process_catalogue_changes_task",
+            "schedule": crontab(minute="*/2"),
+            "kwargs": {"phase": "display", "limit": 18},
+            "options": {"expires": 120},
+        },
+        "catalogue-quarter-exit-refresh": {
+            "task": "apps.ai.tasks.process_catalogue_changes_task",
+            "schedule": crontab(minute="1-59/2"),
+            "kwargs": {"phase": "refresh", "limit": 2},
+            "options": {"expires": 120},
+        },
+        "daily-catalogue-id-discovery": {
+            "task": "apps.sync.tasks.catalogue.schedule_source_deltas_task",
+            "schedule": crontab(hour="5-23", minute="*/30"),
+        },
+        "daily-catalogue-source-signatures": {
+            "task": "apps.sync.tasks.catalogue.reconcile_source_signatures_task",
+            "schedule": crontab(hour=6, minute=20),
         },
         "season-source-refresh": {
             "task": "apps.sync.tasks.season.run_season_pipeline_task",

@@ -137,6 +137,7 @@ export function SubjectPage() {
         <div className="order-2 grid gap-5 self-start lg:order-2">
           <div className="grid gap-x-6 gap-y-5 lg:grid-cols-2">
             <SubjectMarkSection
+              collectionAvailable={subject.collection_available === true}
               className={overviewSectionClass}
               context={contextQuery.data}
               finishedCount={finishedPrimaryCount}
@@ -193,7 +194,7 @@ export function SubjectPage() {
       </div>
       <MarkEditorDialog
         context={contextQuery.data}
-        open={isMarkDialogOpen}
+        open={isMarkDialogOpen && (subject.collection_available || Boolean(userSubject))}
         subjectId={subjectId}
         totalEpisodeCount={totalPrimaryCount}
         onOpenChange={setIsMarkDialogOpen}

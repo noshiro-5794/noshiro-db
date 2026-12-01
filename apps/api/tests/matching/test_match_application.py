@@ -72,12 +72,25 @@ async def test_dry_run_wraps_without_writing_cursor(monkeypatch):
     window = AsyncMock(side_effect=[([], 2), ([proposal()], 2)])
     monkeypatch.setattr(batch, "read_window", window)
     monkeypatch.setattr(batch, "gate_reasons", AsyncMock(return_value=[]))
+    monkeypatch.setattr(batch, "has_current_evidence", AsyncMock(return_value=True))
     result = await batch.apply_proposals(object(), limit=1)
     assert result["completed_pass"]
     assert result["cursor_before"] == result["cursor_after"] == 0
     assert result["would_bind"] == 1
     assert result["accepted"] == 0
     query.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_automatic_batch_requires_matching_evaluation(monkeypatch):
+    policy = SimpleNamespace(policy_version="title-similarity-v2")
+    monkeypatch.setattr(batch, "fetch", AsyncMock(return_value=[policy]))
+    monkeypatch.setattr(batch, "automatic_policy_ready", AsyncMock(return_value=False))
+    window = AsyncMock()
+    monkeypatch.setattr(batch, "read_window", window)
+    result = await batch.apply_proposals(object(), apply=True, automatic=True)
+    assert result == {"processed": 0, "accepted": 0, "reason": "automatic_policy_not_ready"}
+    window.assert_not_awaited()
 
 
 @pytest.mark.asyncio

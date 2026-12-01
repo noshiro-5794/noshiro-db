@@ -8,7 +8,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 from celery import shared_task
+from sqlalchemy import text
 
+from api.contexts.matching.episode_coverage import reconcile_dated_releases
+from api.contexts.matching.episode_sequences import reconcile_sequences
+from api.contexts.matching.episode_spans import reconcile_spans
 from api.db import fetch
 from api.worker import jobs
 from api.worker.runtime import run
@@ -154,6 +158,24 @@ async def _reconcile_official_mal_links(limit: int | None) -> dict[str, int]:
 
     async with session_scope() as session:
         result = await mal_identity.bind(session, create=True, apply=True, limit=limit)
+    async with session_scope() as session:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+        await session.execute(text("SET LOCAL lock_timeout='5s'"))
+        await session.execute(text("SET LOCAL statement_timeout='45s'"))
+        partitions = await reconcile_dated_releases(session)
+    result.update({f"episode_coverage_{outcome}": count for outcome, count in partitions.items()})
+    async with session_scope() as session:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+        await session.execute(text("SET LOCAL lock_timeout='5s'"))
+        await session.execute(text("SET LOCAL statement_timeout='45s'"))
+        sequences = await reconcile_sequences(session)
+    result.update({f"episode_sequence_{outcome}": count for outcome, count in sequences.items()})
+    async with session_scope() as session:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+        await session.execute(text("SET LOCAL lock_timeout='5s'"))
+        await session.execute(text("SET LOCAL statement_timeout='45s'"))
+        spans = await reconcile_spans(session)
+    result.update({f"episode_span_{outcome}": count for outcome, count in spans.items()})
     return result
 
 
@@ -250,37 +272,9 @@ def import_anilist_media_task(anilist_id: int, *, job_id: str | None = None) -> 
 async def _run_airing_daily(
     batch_size: int | None, job_id: str | None, lease_owner: str
 ) -> dict[str, Any]:
-    from datetime import UTC, datetime
-
-    import api.worker.airing_daily as airing_daily
-    import api.worker.anilist_import as anilist_import
-    import api.worker.mal_import as mal_import
-    import api.worker.subject_import as subject_import
-    from api.integrations.providers.anilist import AniListClient
-    from api.integrations.providers.bangumi import BangumiClient
-    from api.integrations.providers.mal import MALClient
-
-    mal = MALClient()
-    anilist = AniListClient()
-    bangumi = BangumiClient()
-
-    async def fetch_anime(external_id: int) -> dict[str, Any]:
-        return await fetch_archived(session_scope, mal.fetch_anime, external_id)
-
-    async def fetch_media(external_id: int) -> dict[str, Any]:
-        return await fetch_archived(session_scope, anilist.fetch_media, external_id)
-
-    async def fetch_subject(external_id: int) -> dict[str, Any]:
-        return await fetch_archived(session_scope, bangumi.fetch_subject, external_id)
-
-    async def import_anime(session: Any, media: dict[str, Any]) -> None:
-        await mal_import.import_anime(session, media)
-
-    async def import_media(session: Any, media: dict[str, Any]) -> None:
-        await anilist_import.import_media(session, media)
-
-    async def import_subject(session: Any, subject: dict[str, Any]) -> None:
-        await subject_import.import_subject(session, subject)
+    from api.shared.dispatch import SYNC_TASK, publish
+    from api.worker.airing_daily import schedule_refresh
+    from api.worker.season_sources import local_today
 
     async with session_scope() as session:
         if job_id and not await jobs.claim(
@@ -291,28 +285,32 @@ async def _run_airing_daily(
             session,
             job_id=job_id,
             total_count=0,
-            current_label="Refreshing the airing board",
+            current_label="Scheduling daily airing refreshes",
             lease_owner=lease_owner,
         )
-        try:
-            result = await airing_daily.sync_day(
+    try:
+        async with session_scope() as session:
+            due = await schedule_refresh(
                 session,
-                now=datetime.now(UTC),
-                batch_size=batch_size or int(os.environ.get("AIRING_DAILY_BATCH_SIZE", "100")),
-                fetch_anime=fetch_anime,
-                fetch_media=fetch_media,
-                fetch_subject=fetch_subject,
-                import_anime=import_anime,
-                import_media=import_media,
-                import_subject=import_subject,
+                today=local_today(),
+                batch_size=max(
+                    1, batch_size or int(os.environ.get("AIRING_DAILY_BATCH_SIZE", "8"))
+                ),
             )
+        scheduled = {}
+        for provider, campaign in due.items():
+            if publish(SYNC_TASK, {"campaign_id": str(campaign)}, queue="sync") is not None:
+                scheduled[provider] = str(campaign)
+        result = {"scheduled": scheduled}
+        async with session_scope() as session:
             await jobs.mark_succeeded(
                 session, job_id=job_id, result=result, lease_owner=lease_owner
             )
-            return result
-        except Exception as error:
+        return result
+    except Exception as error:
+        async with session_scope() as session:
             await jobs.mark_failed(session, job_id=job_id, error=error, lease_owner=lease_owner)
-            raise
+        raise
 
 
 @shared_task(  # type: ignore[untyped-decorator]
@@ -324,7 +322,7 @@ async def _run_airing_daily(
 def run_airing_daily_task(
     batch_size: int | None = None, job_id: str | None = None
 ) -> dict[str, Any]:
-    """Refresh one window of the airing board, oldest state first."""
+    """Dispatch durable quarter refresh campaigns for the active board."""
     from celery import current_task
 
     lease_owner = f"celery:{current_task.request.id}"

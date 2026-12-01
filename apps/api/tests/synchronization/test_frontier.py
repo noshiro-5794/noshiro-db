@@ -6,7 +6,7 @@ a database to exercise.
 
 from __future__ import annotations
 
-from api.worker.frontier import Frontier, ProviderError, walk
+from api.worker.frontier import Frontier, ProviderError, revisit_frontier, walk
 
 START = Frontier(highest_existing_id=100, probed_to=100, seed=100)
 
@@ -90,3 +90,20 @@ def test_a_failure_on_the_last_allowed_probe_keeps_its_reason() -> None:
     result = walk(fetch, start=START, window=2, max_misses=3)
     assert result.probed == 2
     assert result.stopped_by == "provider_error"
+
+
+def test_revisit_recovers_late_ids_and_resumes_past_the_old_frontier() -> None:
+    checked = []
+
+    def fetch(value: int) -> dict[str, int]:
+        checked.append(value)
+        if value not in {102, 152}:
+            raise ProviderError("not found", status_code=404)
+        return {"id": value}
+
+    result = revisit_frontier(fetch, start=Frontier(100, 150, 100), window=10, max_misses=3)
+
+    assert checked == [101, 102, 103, 151, 152, 153, 154, 155]
+    assert result.highest_existing_id == 152
+    assert result.probed_to == 155
+    assert result.probed == len(checked)

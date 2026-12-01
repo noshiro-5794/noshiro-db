@@ -17,7 +17,7 @@ SWEEP_TASK_NAME = "match_candidate_sweep"
 POLICY_VERSION = "title-similarity-v2"
 MAX_NAMES_PER_SIDE = 8
 MAX_LINKS_PER_SIDE = 6
-STRUCTURED_PREDICATES = ("release-date", "episode-count", "platform")
+STRUCTURED_PREDICATES = ("release-date", "release-period", "episode-count", "platform")
 NAME_RANK = {"original": 0, "official": 1, "romanized": 2, "short": 3, "alias": 4, "translated": 5}
 
 
@@ -41,6 +41,7 @@ class ProviderCandidateService:
         limit: int | None = None,
         skip_processed: bool = True,
         max_names_per_side: int = MAX_NAMES_PER_SIDE,
+        source_entity_ids: tuple[UUID, ...] | None = None,
     ) -> dict[str, Any]:
         """Propose pairs for the next window of the source catalogue.
 
@@ -74,7 +75,8 @@ class ProviderCandidateService:
             target_namespace=target_namespace,
         )
 
-        if create:
+        rotating = source_entity_ids is None
+        if create and rotating:
             await self.session.execute(
                 text("SELECT pg_advisory_xact_lock(hashtextextended(:scope, 0))"),
                 {"scope": f"{SWEEP_TASK_NAME}:{shard}"},
@@ -84,7 +86,8 @@ class ProviderCandidateService:
             source_namespace=source_namespace,
             source_work_types=tuple(source_work_types),
             shard=shard,
-            batch=batch,
+            batch=batch if rotating else len(source_entity_ids or ()),
+            entity_ids=source_entity_ids,
         )
         summary: dict[str, Any] = {
             "source_provider": source_provider,
@@ -110,7 +113,7 @@ class ProviderCandidateService:
             "pairs": [],
         }
         if not window:
-            if create and completed_pass:
+            if create and rotating and completed_pass:
                 await self._write_cursor(shard=shard, cursor=0, total=total)
                 summary["cursor_after"] = 0
             return summary
@@ -120,12 +123,18 @@ class ProviderCandidateService:
             window = await self._drop_decided(
                 window=window,
                 policy_version=policy_version,
+                source_provider=source_provider,
+                target_provider=target_provider,
                 summary=summary,
             )
         names_by_entity = await self._names_for_entities(
             [entity_id for entity_id, _ in window],
+            provider=source_provider,
+            namespace=source_namespace,
             limit=max_names_per_side,
         )
+        comparisons = []
+        attribute_ids: dict[str, None] = {}
         for entity_id, _ordinal in window:
             summary["source_entities"] += 1
             names = names_by_entity.get(str(entity_id)) or []
@@ -151,15 +160,23 @@ class ProviderCandidateService:
             selected = above_floor or best[:1]
             summary["pairs_blocked"] += len(best)
             summary["pairs_below_floor"] += len(best) - len(above_floor)
-            attributes = await self._attributes_for_entities(
-                [str(entity_id), *(match["entity_id"] for match in selected)]
-            )
-            source_attributes = attributes.get(str(entity_id), {})
+            comparisons.append((str(entity_id), selected, margin))
+            attribute_ids.setdefault(str(entity_id))
             for match in selected:
+                attribute_ids.setdefault(match["entity_id"])
+
+        attributes = {}
+        ordered_ids = list(attribute_ids)
+        for start in range(0, len(ordered_ids), 500):
+            attributes.update(await self._attributes_for_entities(ordered_ids[start : start + 500]))
+        for entity_id, selected, margin in comparisons:
+            source_attributes = attributes.get(str(entity_id), {})
+            for rank, match in enumerate(selected):
                 target_attributes = attributes.get(match["entity_id"], {})
                 comparison, conflicts = self._compare(
                     source=source_attributes, target=target_attributes
                 )
+                candidate_margin = margin if rank == 0 else 0.0
                 summary["pairs"].append(
                     {
                         "source_entity": str(entity_id),
@@ -167,7 +184,7 @@ class ProviderCandidateService:
                         "source_text": match["source_text"],
                         "target_text": match["target_text"],
                         "similarity": round(match["similarity"], 4),
-                        "margin": round(margin, 4),
+                        "margin": round(candidate_margin, 4),
                         "hard_conflicts": len(conflicts),
                     }
                 )
@@ -182,12 +199,13 @@ class ProviderCandidateService:
                     source_text=match["source_text"],
                     target_text=match["target_text"],
                     similarity=match["similarity"],
-                    margin=margin,
+                    margin=candidate_margin,
                     provider_pair=f"{source_provider}:{target_provider}",
                     source_attributes=source_attributes,
                     target_attributes=target_attributes,
                     comparison=comparison,
                     conflicts=conflicts,
+                    refresh_existing=not skip_processed,
                 )
                 if created is not None:
                     summary["candidates_created"] += 1
@@ -195,7 +213,7 @@ class ProviderCandidateService:
         # The window is idempotent - a run that dies half way only redoes it - so
         # the cursor is written once per run instead of once per entity. A dry run
         # must not move it: nothing was written for the pairs it reported.
-        if create and window_end > cursor:
+        if create and rotating and window_end > cursor:
             await self._write_cursor(shard=shard, cursor=window_end, total=total)
             summary["cursor_after"] = window_end
         return summary
@@ -298,24 +316,28 @@ class ProviderCandidateService:
         source_work_types: tuple[str, ...],
         shard: str,
         batch: int,
+        entity_ids: tuple[UUID, ...] | None = None,
     ) -> tuple[list[tuple[str, int]], int, int, bool]:
-        rows = await fetch(
-            self.session,
-            "SELECT current_id FROM sync_state WHERE task_name = :task AND shard = :shard",
-            {"task": SWEEP_TASK_NAME, "shard": shard},
-        )
-        cursor = int(rows[0].current_id) if rows else 0
+        cursor = 0
+        if entity_ids is None:
+            state = await fetch(
+                self.session,
+                "SELECT current_id FROM sync_state WHERE task_name = :task AND shard = :shard",
+                {"task": SWEEP_TASK_NAME, "shard": shard},
+            )
+            cursor = int(state[0].current_id) if state else 0
         rows = await fetch(
             self.session,
             """
             WITH source AS (
               SELECT DISTINCT e.id AS entity_id, e.created_at
               FROM entity e JOIN entity_representation rep ON rep.entity_id = e.id AND rep.is_active
-              JOIN provider_record r ON r.id = rep.provider_record_id
+              JOIN provider_record r ON r.id=rep.provider_record_id AND r.status='active'
               JOIN provider_namespace ns ON ns.id = r.namespace_id
               JOIN provider p ON p.id = ns.provider_id
               JOIN work w ON w.entity_id = e.id
               WHERE ns.slug = :namespace AND p.slug = :provider AND w.work_type = ANY(:types)
+                AND (CAST(:ids AS uuid[]) IS NULL OR e.id=ANY(CAST(:ids AS uuid[])))
             ), ordered AS (
               SELECT entity_id, row_number() OVER (ORDER BY created_at, entity_id) AS rn,
                      count(*) OVER () AS total FROM source
@@ -327,6 +349,7 @@ class ProviderCandidateService:
                 "types": list(source_work_types),
                 "cursor": cursor,
                 "batch": max(1, batch),
+                "ids": list(entity_ids) if entity_ids is not None else None,
             },
         )
         if not rows:
@@ -340,15 +363,35 @@ class ProviderCandidateService:
         )
 
     async def _drop_decided(
-        self, *, window: list[tuple[str, int]], policy_version: str, summary: dict[str, Any]
+        self,
+        *,
+        window: list[tuple[str, int]],
+        policy_version: str,
+        source_provider: str,
+        target_provider: str,
+        summary: dict[str, Any],
     ) -> list[tuple[str, int]]:
+        if not window:
+            return []
         rows = await fetch(
             self.session,
             """
-            SELECT left_entity_id, right_entity_id FROM match_candidate
-            WHERE policy_version = :policy AND status = ANY(:statuses)
+            SELECT candidate.left_entity_id, candidate.right_entity_id
+            FROM match_candidate candidate JOIN match_evidence evidence
+              ON evidence.candidate_id=candidate.id AND evidence.evidence_type='title_similarity'
+            WHERE candidate.policy_version=:policy
+              AND candidate.status IN ('pending','accepted','grouped')
+              AND (candidate.left_entity_id=ANY(:ids) OR candidate.right_entity_id=ANY(:ids))
+              AND evidence.value->>'provider_pair'=ANY(:provider_pairs)
         """,
-            {"policy": policy_version, "statuses": ["pending", "accepted", "grouped"]},
+            {
+                "policy": policy_version,
+                "ids": [UUID(entity_id) for entity_id, _ in window],
+                "provider_pairs": [
+                    f"{source_provider}:{target_provider}",
+                    f"{target_provider}:{source_provider}",
+                ],
+            },
         )
         decided = {
             str(value) for row in rows for value in (row.left_entity_id, row.right_entity_id)
@@ -358,19 +401,35 @@ class ProviderCandidateService:
         return kept
 
     async def _names_for_entities(
-        self, entity_ids: list[str], *, limit: int
+        self, entity_ids: list[str], *, provider: str, namespace: str, limit: int
     ) -> dict[str, list[str]]:
+        if not entity_ids:
+            return {}
         rows = await fetch(
             self.session,
             """
-            SELECT entity_id, text FROM entity_name WHERE entity_id = ANY(:ids) AND text <> ''
-            ORDER BY entity_id, kind, language, id
+            SELECT name.entity_id, name.text, name.kind FROM entity_name name
+            JOIN provider_current_observation current ON current.observation_id=name.observation_id
+              AND current.provider_record_id=name.provider_record_id
+              AND current.schema_name='index.work'
+            JOIN entity_representation rep ON rep.entity_id=name.entity_id
+              AND rep.provider_record_id=name.provider_record_id AND rep.is_active
+            JOIN provider_record record
+              ON record.id=name.provider_record_id AND record.status='active'
+            JOIN provider_namespace ns ON ns.id=record.namespace_id AND ns.slug=:namespace
+            JOIN provider p ON p.id=ns.provider_id AND p.slug=:provider AND p.is_enabled
+            WHERE name.entity_id=ANY(:ids) AND name.text<>'' AND NOT name.is_machine_generated
+            ORDER BY name.entity_id, name.language, name.id
         """,
-            {"ids": [UUID(value) for value in entity_ids]},
+            {
+                "ids": [UUID(value) for value in entity_ids],
+                "provider": provider,
+                "namespace": namespace,
+            },
         )
         names: dict[str, list[str]] = defaultdict(list)
         seen: dict[str, set[str]] = defaultdict(set)
-        for row in rows:
+        for row in sorted(rows, key=lambda row: NAME_RANK.get(row.kind, 9)):
             key = str(row.entity_id)
             normalized = " ".join(str(row.text).split())
             folded = normalized.casefold()
@@ -390,41 +449,53 @@ class ProviderCandidateService:
         top_k: int,
     ) -> tuple[list[dict[str, Any]], float]:
         best: dict[str, dict[str, Any]] = {}
-        for name in names:
-            rows = await fetch(
-                self.session,
-                """
-                SELECT en.entity_id, en.text, similarity(en.text, :name) AS sim
-                FROM entity_name en
-                JOIN entity_representation rep ON rep.entity_id = en.entity_id AND rep.is_active
-                JOIN provider_record r ON r.id = rep.provider_record_id
-                JOIN provider_namespace ns ON ns.id = r.namespace_id
-                JOIN provider p ON p.id = ns.provider_id
-                JOIN work w ON w.entity_id = en.entity_id
-                WHERE ns.slug = :namespace AND p.slug = :provider AND w.work_type = ANY(:types)
-                  AND btrim(en.text) <> '' AND en.text % :name
-                  AND similarity(en.text, :name) >= :minimum
-                ORDER BY sim DESC, en.entity_id LIMIT :limit
+        rows = await fetch(
+            self.session,
+            """
+            SELECT hits.*, aliases.name AS source_text
+            FROM unnest(CAST(:names AS text[])) WITH ORDINALITY AS aliases(name, position)
+            CROSS JOIN LATERAL (
+                SELECT target.entity_id,target.text,target.sim FROM (
+                    SELECT DISTINCT ON (en.entity_id) en.entity_id,en.text,
+                           similarity(en.text,aliases.name) AS sim
+                    FROM entity_name en
+                    JOIN provider_current_observation current
+                      ON current.observation_id=en.observation_id
+                      AND current.provider_record_id=en.provider_record_id
+                      AND current.schema_name='index.work'
+                    JOIN entity_representation rep ON rep.entity_id=en.entity_id
+                      AND rep.provider_record_id=en.provider_record_id AND rep.is_active
+                    JOIN provider_record r ON r.id=en.provider_record_id AND r.status='active'
+                    JOIN provider_namespace ns ON ns.id=r.namespace_id AND ns.slug=:namespace
+                    JOIN provider p ON p.id=ns.provider_id AND p.slug=:provider AND p.is_enabled
+                    JOIN work w ON w.entity_id=en.entity_id AND w.work_type=ANY(:types)
+                    JOIN entity entity ON entity.id=en.entity_id AND entity.lifecycle='active'
+                    WHERE btrim(en.text)<>'' AND NOT en.is_machine_generated
+                      AND en.text % aliases.name AND similarity(en.text,aliases.name)>=:minimum
+                    ORDER BY en.entity_id,sim DESC,en.id
+                ) target ORDER BY target.sim DESC,target.entity_id LIMIT :limit
+            ) hits
+            ORDER BY aliases.position, hits.sim DESC, hits.entity_id
             """,
-                {
-                    "name": name,
-                    "namespace": target_namespace,
-                    "provider": target_provider,
-                    "types": list(target_work_types),
-                    "minimum": min_similarity,
-                    "limit": top_k,
-                },
-            )
-            for row in rows:
-                key = str(row.entity_id)
-                if key not in best or float(row.sim) > best[key]["similarity"]:
-                    best[key] = {
-                        "entity_id": key,
-                        "text": row.text,
-                        "similarity": float(row.sim),
-                        "source_text": name,
-                        "target_text": row.text,
-                    }
+            {
+                "names": names,
+                "namespace": target_namespace,
+                "provider": target_provider,
+                "types": list(target_work_types),
+                "minimum": min_similarity,
+                "limit": top_k,
+            },
+        )
+        for row in rows:
+            key = str(row.entity_id)
+            if key not in best or float(row.sim) > best[key]["similarity"]:
+                best[key] = {
+                    "entity_id": key,
+                    "text": row.text,
+                    "similarity": float(row.sim),
+                    "source_text": row.source_text,
+                    "target_text": row.text,
+                }
         ordered = sorted(best.values(), key=lambda item: (-item["similarity"], item["entity_id"]))
         margin = (
             max(0.0, ordered[0]["similarity"] - ordered[1]["similarity"])
@@ -433,7 +504,9 @@ class ProviderCandidateService:
         )
         return ordered, margin
 
-    async def _attributes_for_entities(self, entity_ids: list[str]) -> dict[str, dict[str, Any]]:
+    async def _attributes_for_entities(
+        self, entity_ids: list[str], *, include_links: bool = True
+    ) -> dict[str, dict[str, Any]]:
         ids = [UUID(value) for value in dict.fromkeys(entity_ids)]
         attributes: dict[str, dict[str, Any]] = {
             str(value): {
@@ -449,8 +522,16 @@ class ProviderCandidateService:
         }
         rows = await fetch(
             self.session,
-            "SELECT entity_id, text, language, kind FROM entity_name "
-            "WHERE entity_id = ANY(:ids) AND text <> ''",
+            """
+            SELECT n.entity_id, n.text, n.language, n.kind FROM entity_name n
+            WHERE n.entity_id=ANY(:ids) AND NOT n.is_machine_generated AND n.text<>''
+              AND ((n.observation_id IS NULL AND n.provider_record_id IS NULL) OR EXISTS (
+                  SELECT 1 FROM provider_current_observation c
+                  JOIN provider_record r ON r.id=c.provider_record_id AND r.status='active'
+                  JOIN entity_representation e ON e.provider_record_id=r.id AND e.is_active
+                  WHERE c.observation_id=n.observation_id AND e.entity_id=n.entity_id
+              ))
+            """,
             {"ids": ids},
         )
         names: dict[str, list[tuple[int, str]]] = defaultdict(list)
@@ -475,9 +556,25 @@ class ProviderCandidateService:
         rows = await fetch(
             self.session,
             """
-            SELECT f.entity_id, p.slug, f.value FROM fact f
+            SELECT f.entity_id, p.slug, jsonb_agg(DISTINCT f.value)->0 AS value FROM fact f
             JOIN predicate p ON p.id = f.predicate_id
-            WHERE f.entity_id = ANY(:ids) AND p.slug = ANY(:predicates) AND f.status = 'selected'
+            WHERE f.entity_id = ANY(:ids) AND p.slug = ANY(:predicates) AND f.status <> 'rejected'
+              AND EXISTS (
+                  SELECT 1 FROM fact_evidence evidence
+                  JOIN provider_observation observation ON observation.id=evidence.observation_id
+                  JOIN provider_current_observation current
+                    ON current.observation_id=observation.id
+                   AND current.provider_record_id=observation.provider_record_id
+                  JOIN entity_representation representation
+                    ON representation.provider_record_id=observation.provider_record_id
+                   AND representation.entity_id=f.entity_id AND representation.is_active
+                  JOIN provider_record record
+                    ON record.id=observation.provider_record_id AND record.status='active'
+                  WHERE evidence.fact_id=f.id
+              )
+            GROUP BY f.entity_id,p.slug
+            HAVING count(DISTINCT f.value)=1
+            ORDER BY p.slug
         """,
             {"ids": ids, "predicates": list(STRUCTURED_PREDICATES)},
         )
@@ -487,6 +584,17 @@ class ProviderCandidateService:
                 item["release_date"], item["release_year"] = (
                     _as_iso_date(row.value),
                     _as_year(row.value),
+                )
+            elif (
+                row.slug == "release-period"
+                and isinstance(row.value, dict)
+                and row.value.get("precision") == "day"
+                and item["release_date"] is None
+            ):
+                period_start = row.value.get("start")
+                item["release_date"], item["release_year"] = (
+                    _as_iso_date(period_start),
+                    _as_year(period_start),
                 )
             elif row.slug == "episode-count":
                 item["episode_count"] = _as_int(row.value)
@@ -509,10 +617,24 @@ class ProviderCandidateService:
                 item["episode_count"] = int(row.episode_count)
             if item["platform"] is None and row.format:
                 item["platform"] = str(row.format)
+        if not include_links:
+            return attributes
         rows = await fetch(
             self.session,
-            "SELECT entity_id, url FROM external_link WHERE entity_id = ANY(:ids) "
-            "ORDER BY entity_id, id",
+            """
+            SELECT link.entity_id,link.url FROM external_link link
+            JOIN provider_record record ON record.id=link.provider_record_id
+              AND record.status='active'
+            JOIN provider_namespace namespace ON namespace.id=record.namespace_id
+            JOIN provider ON provider.id=namespace.provider_id AND provider.is_enabled
+              AND provider.ai_usage_policy='allowed'
+            WHERE link.entity_id=ANY(:ids) AND EXISTS (
+              SELECT 1 FROM provider_current_observation current
+              WHERE current.provider_record_id=record.id
+                AND current.observation_id=link.observation_id
+            )
+            ORDER BY link.entity_id,link.id
+            """,
             {"ids": ids},
         )
         for row in rows:
@@ -536,6 +658,7 @@ class ProviderCandidateService:
         target_attributes: dict[str, Any],
         comparison: dict[str, Any],
         conflicts: list[dict[str, Any]],
+        refresh_existing: bool = False,
     ) -> str | None:
         left, right = sorted((UUID(source_entity_id), UUID(target_entity_id)), key=str)
         async with self.session.begin_nested():
@@ -558,9 +681,43 @@ class ProviderCandidateService:
                     "conflicts": json.dumps(conflicts),
                 },
             )
-            if not rows:
+            inserted = bool(rows)
+            if inserted:
+                candidate_id = rows[0].id
+            elif refresh_existing:
+                existing = await fetch(
+                    self.session,
+                    """
+                    SELECT c.id,c.score,c.runner_up_margin,e.value AS attributes
+                    FROM match_candidate c LEFT JOIN match_evidence e ON e.candidate_id=c.id
+                      AND e.evidence_type='work_attributes' AND e.observation_id IS NULL
+                    WHERE c.left_entity_id=:left AND c.right_entity_id=:right
+                      AND c.policy_version=:policy AND c.status='pending'
+                    FOR UPDATE OF c
+                    """,
+                    {"left": left, "right": right, "policy": policy_version},
+                )
+                if not existing:
+                    return None
+                current = existing[0]
+                candidate_id = current.id
+                previous = current.attributes or {}
+                if previous.get("source_entity_id") == target_entity_id:
+                    # Ranking is directional. Keep the direction that generated the candidate.
+                    source_entity_id, target_entity_id = target_entity_id, source_entity_id
+                    source_attributes, target_attributes = target_attributes, source_attributes
+                    source_text, target_text = target_text, source_text
+                    provider_pair = previous.get("provider_pair", provider_pair)
+                    similarity, margin = float(current.score), float(current.runner_up_margin)
+                    comparison, conflicts = self._compare(
+                        source=source_attributes, target=target_attributes
+                    )
+            else:
                 return None
-            candidate_id = rows[0].id
+            changed = not inserted and (
+                round(similarity, 4) != float(current.score)
+                or round(margin, 4) != float(current.runner_up_margin)
+            )
             for kind, value, weight in (
                 (
                     "title_similarity",
@@ -585,12 +742,16 @@ class ProviderCandidateService:
                     1,
                 ),
             ):
-                await fetch(
+                updates = await fetch(
                     self.session,
                     """
                     INSERT INTO match_evidence
                       (candidate_id, evidence_type, value, weight, created_at, updated_at)
                     VALUES (:candidate, :kind, CAST(:value AS jsonb), :weight, now(), now())
+                    ON CONFLICT (candidate_id,evidence_type,observation_id) DO UPDATE
+                    SET value=EXCLUDED.value,weight=EXCLUDED.weight,updated_at=clock_timestamp()
+                    WHERE (match_evidence.value,match_evidence.weight)
+                      IS DISTINCT FROM (EXCLUDED.value,EXCLUDED.weight)
                     RETURNING id
                 """,
                     {
@@ -600,7 +761,33 @@ class ProviderCandidateService:
                         "weight": weight,
                     },
                 )
-        return str(candidate_id)
+                changed |= bool(updates)
+            if not inserted and changed:
+                await fetch(
+                    self.session,
+                    """
+                    UPDATE match_candidate SET score=:score,runner_up_margin=:margin,
+                      hard_conflicts=CAST(:conflicts AS jsonb),updated_at=clock_timestamp()
+                    WHERE id=:id RETURNING id
+                    """,
+                    {
+                        "id": candidate_id,
+                        "score": round(min(max(similarity, 0.0), 1.0), 4),
+                        "margin": round(min(max(margin, 0.0), 1.0), 4),
+                        "conflicts": json.dumps(conflicts),
+                    },
+                )
+                await fetch(
+                    self.session,
+                    """
+                    UPDATE ai_proposal
+                    SET status='abstained',policy_reason='Candidate evidence was superseded.',
+                        decided_at=clock_timestamp()
+                    WHERE match_candidate_id=:candidate AND status='pending' RETURNING id
+                    """,
+                    {"candidate": candidate_id},
+                )
+        return str(candidate_id) if inserted else None
 
 
 def _as_int(value: Any) -> int | None:

@@ -15,6 +15,8 @@ from api.worker.tasks import (  # noqa: F401
     ai,
     calendar,
     campaigns,
+    catalogue_changes,
+    catalogue_sources,
     frontier,
     incremental,
     linking,

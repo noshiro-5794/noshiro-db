@@ -11,7 +11,11 @@ from .rules import propose
 from .work_fields import FieldChoice
 
 SYSTEM_PROMPT = """\
-You decide what a catalogue page shows for one work. Reply with JSON only:
+Compose the localized catalogue metadata for one work. The synopsis must be fresh prose.
+Keep numerals out of the synopsis, including digits in dates, quantities, ages, ordinal
+markers, and numbers copied from a title. If the name contains digits, use the person's
+role or a generic description instead of altering that name. Numeric JSON identifiers
+still belong in the other fields. Reply with JSON only:
 {
   "title_name_id": <id of one name from the bundle>,
   "description": "<a rewritten synopsis in Markdown>",
@@ -26,17 +30,32 @@ Rules:
 - Resolve duplicate fields across sources. Keep the original values and all scope
   qualifiers verbatim. Localize the field label only. Prefer whole, explicit credits.
 - Omit ambiguous labels, placeholders and opaque IDs. Order useful work metadata first.
+  Select at most twelve fields. The catalogue fills the other known fields from its sources.
   A credit line is display text, not an episode, character or identity assignment.
 - Prefer a title already attested in the requested language. Original titles are
   displayed separately and preserved verbatim.
-- Rewrite the synopsis freely in organization, wording, length and paragraph structure
-  without adding unsupported claims or spoilers. Markdown paragraphs, emphasis and lists
-  are supported. Leave the synopsis empty when there is no synopsis evidence.
-- You may rewrite the description, but every number or date you state must appear
-  in a cited description.
+- Summarize the premise in at most two short paragraphs. Make fresh choices about which
+  details to include and in what order. Start with the situation or conflict, then explain
+  what the main characters do. Use source descriptions for the premise, with no spoilers.
+  Markdown emphasis is allowed. Use prose paragraphs without numbered sections or lists.
+- For a short source, rewrite the idea in a different sentence structure. Avoid copying
+  its opening phrase or reusing clauses in the same order. Leave the synopsis empty
+  when no source description is available.
+- Keep spelled-out quantities and chronology grounded in the cited descriptions. Omit
+  details that would need an unsupported number. This applies equally to Japanese,
+  Chinese, and English prose.
 - Write in the requested language; if it is empty, write in the language of the
   descriptions you cite.
 - Do not invent facts. If the bundle does not support a detail, leave it out.
+"""
+
+REPAIR_PROMPT = """\
+
+This is a validation retry. Write one short paragraph in the requested language.
+Describe the premise in fresh wording and a different sentence structure.
+Use plain text without dates, numerals, quotations or Markdown lists. If a name
+contains a number, use a generic reference where possible. Cite the descriptions
+that support the rewritten premise. Keep the remaining fields in the same JSON schema.
 """
 
 
@@ -53,11 +72,17 @@ def _bundle_for_prompt(bundle: dict[str, Any]) -> dict[str, Any]:
 
 async def propose_with_model(
     bundle: dict[str, Any],
+    *,
+    repair: bool = False,
 ) -> tuple[DisplayProposal, dict[str, Any]]:
     if not bundle.get("ai_evidence") or bundle["entity"]["entity_type"] != "work":
         raise ValueError("A work bundle filtered for AI use is required.")
     base = propose(bundle)
-    result, usage = await complete_json(system=SYSTEM_PROMPT, payload=_bundle_for_prompt(bundle))
+    result, usage = await complete_json(
+        system=SYSTEM_PROMPT + (REPAIR_PROMPT if repair else ""),
+        payload=_bundle_for_prompt(bundle),
+        disable_reasoning=True,
+    )
     proposal = DisplayProposal(
         title_name_id=int(result.get("title_name_id", base.title_name_id)),
         description_text=str(result.get("description", "")),

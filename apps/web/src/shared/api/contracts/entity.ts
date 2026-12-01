@@ -130,6 +130,7 @@ export type EntityOriginalTitle = {
 };
 
 export type EntityDetail = EntitySummary & {
+  collection_available?: boolean;
   names: EntityName[];
   descriptions: EntityDescription[];
   original_title?: EntityOriginalTitle | null;

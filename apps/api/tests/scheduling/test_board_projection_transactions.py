@@ -144,8 +144,6 @@ async def test_later_failure_restores_previous_projection(sources, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_daily_refresh_projects_an_empty_active_board_before_selecting_targets(sources):
-    from unittest.mock import AsyncMock
-
     from api.worker import airing_daily, calendar_write
 
     session, _, client = sources
@@ -167,20 +165,10 @@ async def test_daily_refresh_projects_an_empty_active_board_before_selecting_tar
     await calendar_write.create_board(
         session, season_key="2026Q4", observation_id=None, item_count=0
     )
-    mal_fetcher = AsyncMock(return_value={"id": 2})
-    importer = AsyncMock()
-    result = await airing_daily.sync_day(
-        session,
-        now=NOW,
-        batch_size=10,
-        fetch_anime=mal_fetcher,
-        fetch_media=AsyncMock(),
-        fetch_subject=AsyncMock(),
-        import_anime=importer,
-        import_media=AsyncMock(),
-        import_subject=AsyncMock(),
+    result = await airing_daily.schedule_refresh(session, today=NOW.date(), batch_size=10)
+    assert set(result) == {"mal"}
+    items = await fetch(
+        session, "SELECT cursor FROM sync_work_item WHERE campaign_id=:id", {"id": result["mal"]}
     )
-    assert result["processed"] == 1
-    mal_fetcher.assert_awaited_once_with(2)
-    importer.assert_awaited_once_with(session, {"id": 2})
+    assert [item.cursor for item in items] == ["2"]
     assert (await fetch(session, "SELECT count(*) AS n FROM airing_board_entry", {}))[0].n == 1

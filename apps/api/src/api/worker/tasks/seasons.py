@@ -1,15 +1,15 @@
 """Seasonal provider promotion, weekly projection and quarter rollover."""
 
-import os
 from collections.abc import Awaitable, Callable
 from typing import Any
+from uuid import UUID
 
 from celery import shared_task
 
 from api.contexts.scheduling import board_rules
 from api.db import fetch
 from api.shared import dispatch
-from api.worker import anilist_import, board_projection, mal_import, season_sources
+from api.worker import anilist_import, board_projection, mal_import, season_covers, season_sources
 from api.worker.candidates import ProviderCandidateService
 from api.worker.runtime import run
 from api.worker.session import session_scope
@@ -89,13 +89,32 @@ async def promote(provider: str, identifiers: list[str]) -> int:
     return imported
 
 
-async def candidates(provider: str) -> dict[str, Any]:
+async def candidates(provider: str, identifiers: list[str]) -> dict[str, Any]:
+    if not identifiers:
+        return {"created_ids": [], "candidates_created": 0}
     async with session_scope() as session:
         service = ProviderCandidateService(session)
-        maximum = int(os.environ.get("MATCH_CANDIDATE_BATCH_SIZE", "2000"))
-        if provider == "mal":
-            return await service.generate_mal_bangumi_candidates(limit=maximum, skip_processed=True)
-        return await service.generate_anime_candidates(create=True, limit=maximum)
+        sources = await fetch(
+            session,
+            """
+            SELECT DISTINCT rep.entity_id
+            FROM entity_representation rep
+            JOIN provider_record r ON r.id=rep.provider_record_id AND r.status='active'
+            JOIN provider_namespace n ON n.id=r.namespace_id
+            JOIN provider p ON p.id=n.provider_id
+            WHERE rep.is_active AND p.slug=:provider AND n.slug='anime'
+              AND r.external_id=ANY(CAST(:identifiers AS text[]))
+            ORDER BY rep.entity_id
+            """,
+            {"provider": provider, "identifiers": identifiers},
+        )
+        scope = tuple(UUID(str(row.entity_id)) for row in sources)
+        generate = (
+            service.generate_mal_bangumi_candidates
+            if provider == "mal"
+            else service.generate_anime_candidates
+        )
+        return await generate(source_entity_ids=scope, skip_processed=False)
 
 
 async def rebuild_board() -> dict[str, Any]:
@@ -119,7 +138,7 @@ async def mal_pipeline(
     season = await season_sources.sync_mal() if fetch_season else None
     identifiers = await saved_ids("mal", max_items)
     imported = await promote("mal", identifiers)
-    generated = await candidates("mal")
+    generated = await candidates("mal", identifiers)
     board = await rebuild_board()
     dispatched = await evaluate_candidates(generated["created_ids"]) if evaluate else 0
     return {
@@ -135,10 +154,13 @@ async def mal_pipeline(
 
 async def anilist_leg(maximum: int | None) -> dict[str, Any]:
     snapshot = await season_sources.sync_anilist()
-    imported = await promote("anilist", await saved_ids("anilist", maximum))
-    generated = await candidates("anilist")
+    quarter = await season_sources.sync_anilist(airing=False)
+    identifiers = await saved_ids("anilist", maximum)
+    imported = await promote("anilist", identifiers)
+    generated = await candidates("anilist", identifiers)
     return {
         "snapshot": snapshot,
+        "quarter_snapshot": quarter,
         "imported": imported,
         "candidates": generated,
         "candidate_ids": list(generated.get("created_ids") or []),
@@ -290,4 +312,15 @@ def run_season_pipeline_task(
 )
 def check_season_rollover_task() -> dict[str, Any]:
     result: dict[str, Any] = run(rollover())
+    return result
+
+
+@shared_task(  # type: ignore[untyped-decorator]
+    name="apps.sync.tasks.season.refresh_covers_task",
+    queue="sync",
+    soft_time_limit=1200,
+    time_limit=1260,
+)
+def refresh_covers_task(limit: int = 24) -> dict[str, int]:
+    result: dict[str, int] = run(season_covers.refresh(limit))
     return result

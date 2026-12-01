@@ -11,12 +11,10 @@ from api.worker.candidates import ProviderCandidateService
 @pytest.mark.asyncio
 async def test_multilingual_recall_keeps_best_pair_and_runner_up_margin(monkeypatch):
     query = AsyncMock(
-        side_effect=[
-            [
-                SimpleNamespace(entity_id="a", text="Alpha", sim=0.7),
-                SimpleNamespace(entity_id="b", text="Beta", sim=0.6),
-            ],
-            [SimpleNamespace(entity_id="a", text="アルファ", sim=0.9)],
+        return_value=[
+            SimpleNamespace(entity_id="a", text="Alpha", sim=0.7, source_text="Alpha"),
+            SimpleNamespace(entity_id="b", text="Beta", sim=0.6, source_text="Alpha"),
+            SimpleNamespace(entity_id="a", text="アルファ", sim=0.9, source_text="アルファ"),
         ]
     )
     monkeypatch.setattr(candidates, "fetch", query)
@@ -33,6 +31,7 @@ async def test_multilingual_recall_keeps_best_pair_and_runner_up_margin(monkeypa
     assert [item["entity_id"] for item in matches] == ["a", "b"]
     assert matches[0]["source_text"] == "アルファ"
     assert margin == pytest.approx(0.3)
+    query.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -64,6 +63,27 @@ async def test_dry_run_does_not_reset_completed_pass(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_targeted_refresh_does_not_move_catalogue_cursor(monkeypatch):
+    service = ProviderCandidateService(SimpleNamespace(execute=AsyncMock()))
+    identifier = UUID(int=1)
+    window = AsyncMock(return_value=([(str(identifier), 1)], 0, 1, False))
+    monkeypatch.setattr(service, "_sweep_window", window)
+    monkeypatch.setattr(service, "_names_for_entities", AsyncMock(return_value={}))
+    write = AsyncMock()
+    monkeypatch.setattr(service, "_write_cursor", write)
+
+    result = await service.generate_candidates(
+        source_entity_ids=(identifier,), skip_processed=False
+    )
+
+    assert result["source_entities"] == 1
+    assert window.await_args.kwargs["entity_ids"] == (identifier,)
+    assert result["cursor_after"] == 0
+    write.assert_not_awaited()
+    service.session.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_candidates_keep_lowest_hit_when_none_reaches_evaluation_floor(monkeypatch):
     service = ProviderCandidateService(SimpleNamespace(execute=AsyncMock()))
     source = str(UUID(int=1))
@@ -89,6 +109,9 @@ async def test_candidates_keep_lowest_hit_when_none_reaches_evaluation_floor(mon
     assert result["pairs_below_floor"] == 2
     assert len(result["pairs"]) == 1
     assert result["pairs"][0]["target_entity"] == str(UUID(int=2))
+
+    shortlisted = await service.generate_candidates(create=False, eval_min_similarity=0.3)
+    assert [row["margin"] for row in shortlisted["pairs"]] == [0.05, 0.0]
 
 
 @pytest.mark.parametrize("year,conflict", [(2025, False), (2024, True), (None, False)])

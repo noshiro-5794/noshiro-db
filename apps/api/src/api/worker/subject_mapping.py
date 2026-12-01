@@ -1,13 +1,4 @@
-"""Mapping a Bangumi subject payload onto the fields the importer writes.
-
-Every rule here is copied from the Django mapper, including the ones that look arbitrary,
-because the two implementations have to agree on what a subject *is* before the write path
-can be compared:
-
-* ``type`` 1 is a book, split into novel/manga by the platform string; 4 is a game, and a
-  ``galgame`` tag promotes it; 2 is anime, 3 music, anything else ``other``.
-* fields that are present but of the wrong type are treated as absent rather than coerced.
-"""
+"""Map Bangumi subjects to source-backed work metadata."""
 
 from __future__ import annotations
 
@@ -108,6 +99,7 @@ def _infobox_value(value: Any) -> list[str]:
 def map_subject(data: dict[str, Any]) -> dict[str, Any]:
     """The mapped shape the write primitives consume."""
     large, medium = image_urls(data)
+    volumes = data.get("volumes")
     return {
         "subject_type": subject_type(data),
         "title": clean_string(data.get("name"), max_length=256),
@@ -119,18 +111,31 @@ def map_subject(data: dict[str, Any]) -> dict[str, Any]:
         "description": clean_string(data.get("summary")),
         "nsfw": data.get("nsfw") if isinstance(data.get("nsfw"), bool) else False,
         "series": data.get("series") if isinstance(data.get("series"), bool) else False,
-        "volumes": data.get("volumes") if isinstance(data.get("volumes"), int) else None,
-        "eps": data.get("eps") if isinstance(data.get("eps"), int) else None,
+        "volumes": volumes if type(volumes) is int and volumes > 0 else None,
+        "eps": data.get("eps") if type(data.get("eps")) is int else None,
         "total_episodes": data.get("total_episodes")
-        if isinstance(data.get("total_episodes"), int)
+        if type(data.get("total_episodes")) is int
         else None,
         "infobox": infobox_entries(data),
     }
 
 
+def episode_count(mapped: dict[str, Any]) -> tuple[int | None, str]:
+    """Return the recorded count and its source field."""
+    fields = ("eps", "total_episodes")
+    if mapped["subject_type"] != "anime":
+        fields = ("total_episodes", "eps")
+    for field in fields:
+        value = mapped.get(field)
+        if type(value) is int and value > 0:
+            return value, f"/{field}"
+    return None, ""
+
+
 __all__ = [
     "GALGAME_TAG",
     "clean_string",
+    "episode_count",
     "image_urls",
     "infobox_entries",
     "map_subject",
@@ -154,7 +159,7 @@ def work_facts(mapped: dict[str, Any]) -> dict[str, tuple[Any, str]]:
         "platform": mapped.get("platform") or None,
         "series": mapped.get("series"),
         "volumes": mapped.get("volumes"),
-        "episode-count": mapped.get("total_episodes") or mapped.get("eps"),
+        "episode-count": episode_count(mapped)[0],
         "provider-infobox": mapped.get("infobox") or None,
     }
     out: dict[str, tuple[Any, str]] = {}
