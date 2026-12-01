@@ -121,6 +121,14 @@ Japanese movie labels may be folded when all three records identify a film.
 Competing works with the same title and premiere keep the pair open even
 when their episode counts differ.
 
+For a completed TV run, AniList and MyAnimeList may report adjacent premiere
+dates. Reconciliation accepts Bangumi's exact date from that window when all
+three share the original title and episode count and AniList's current
+MyAnimeList ID confirms the existing identity. The finales must agree or
+show the same one-day shift. A competing current title on either premiere
+date keeps the comparison open. The decision records the dates and the three
+source observations.
+
 Bangumi anime projections prefer the declared episode count in `eps`, with
 `total_episodes` as a fallback when no count is declared. The fact records
 which field supplied the value. When the two counts disagree, an exact-source

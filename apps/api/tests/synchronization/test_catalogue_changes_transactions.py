@@ -5,7 +5,7 @@ from uuid import uuid4, uuid5
 
 import pytest
 
-from api.contexts.index.resolution import merge
+from api.contexts.index.resolution import merge, resolve
 from api.contexts.matching import catalogue_reconciliation
 from api.contexts.presentation import metadata_harness
 from api.contexts.presentation.catalogue_refresh import selected_works
@@ -829,3 +829,86 @@ async def test_bangumi_specials_require_current_corroborated_regular_episodes(
 
     await import_episodes(session, bgm, "353", episodes[:2], complete=False)
     assert await catalogue_reconciliation.apply_match(session, pair) == "conflict"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("variant", "matches"),
+    [
+        ("same_finale", True),
+        ("shifted_finale", True),
+        ("different_finale", False),
+        ("incorrect_reference", False),
+        ("competitor", False),
+        ("ongoing", False),
+    ],
+)
+async def test_release_window_uses_exact_dates_and_the_official_identity(
+    bangumi_session, register_provider, variant, matches
+):
+    session = bangumi_session
+    await register_provider("anilist", "AniList")
+    await register_provider("mal", "MyAnimeList")
+    mal = await import_anime(
+        session,
+        {
+            "id": 361,
+            "title": "Midnight Mystery",
+            "alternative_titles": {"ja": "Midnight Mystery!"},
+            "start_date": "2020-10-01",
+            "end_date": "2020-10-22",
+            "num_episodes": 4,
+            "media_type": "tv",
+            "status": "finished_airing",
+        },
+    )
+    last_day = {"shifted_finale": 23, "different_finale": 24}.get(variant, 22)
+    ani = await import_media(
+        session,
+        {
+            "id": 362,
+            "idMal": 360 if variant == "incorrect_reference" else 361,
+            "title": {"native": "Midnight Mystery"},
+            "startDate": {"year": 2020, "month": 10, "day": 2},
+            "endDate": {"year": 2020, "month": 10, "day": last_day},
+            "format": "TV",
+            "episodes": 4,
+            "status": "RELEASING" if variant == "ongoing" else "FINISHED",
+        },
+    )
+    if await resolve(session, mal) != await resolve(session, ani):
+        await merge(session, source_id=mal, target_id=ani, method="rule", reason="Same work")
+    item = {
+        "id": 363,
+        "type": 2,
+        "name": "Midnight Mystery\uff01",
+        "date": "2020-10-01",
+        "platform": "TV",
+        "eps": 4,
+        "total_episodes": 5,
+    }
+    bgm = await import_subject(session, item)
+    if variant == "competitor":
+        await import_subject(session, {**item, "id": 364, "date": "2020-10-02", "eps": 8})
+    pairs = await catalogue_reconciliation.discover(session, saved_only=False)
+    if not matches:
+        assert not pairs
+        return
+    (pair,) = pairs
+    assert {pair.left_id, pair.right_id} == {ani, bgm}
+    dates = {
+        "bangumi_start": "2020-10-01",
+        "anilist_start": "2020-10-02",
+        "anilist_end": f"2020-10-{last_day:02d}",
+        "mal_start": "2020-10-01",
+        "mal_end": "2020-10-22",
+    }
+    assert pair.release_window == dates
+    assert await catalogue_reconciliation.apply_match(session, pair) == "bound"
+    (evidence,) = await fetch(
+        session,
+        "SELECT e.value FROM match_evidence e JOIN match_candidate c ON c.id=e.candidate_id "
+        "WHERE c.policy_version=:policy",
+        {"policy": catalogue_reconciliation.RELEASE_WINDOW_POLICY},
+    )
+    assert evidence.value["release_window"] == dates
