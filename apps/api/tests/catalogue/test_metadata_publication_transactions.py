@@ -6,21 +6,135 @@ from uuid import uuid4
 import pytest
 
 from api.contexts.index.resolution import merge
+from api.contexts.ingestion.metadata import add_names
 from api.contexts.knowledge.agent_runs import create_run
 from api.contexts.presentation import metadata_harness
+from api.contexts.presentation.bundle import build_bundle
 from api.contexts.presentation.catalogue_refresh import (
     existing_synopsis_locales,
     published_synopsis_locales,
 )
 from api.contexts.presentation.detail import entity_detail
-from api.contexts.presentation.display import DisplayProposal, activate
+from api.contexts.presentation.display import DisplayProposal, activate, submit
 from api.contexts.presentation.synopsis_publication import ARCHIVED_BUNDLE
 from api.contexts.presentation.work_fields import FieldChoice
 from api.db import fetch
 from api.shared import inference
 from api.shared.ai import AIError, AIResponseFormatError
+from api.worker.anilist_import import import_media
 from api.worker.mal_import import import_anime
 from api.worker.subject_import import import_subject
+
+
+@pytest.mark.asyncio
+async def test_recover_synopsis_whose_title_came_from_a_related_observation(
+    bangumi_session, register_provider, monkeypatch
+):
+    session = bangumi_session
+    await register_provider("anilist", "AniList")
+    await fetch(session, "UPDATE provider SET ai_usage_policy='allowed' RETURNING id", {})
+    original = "Ocean Voyagers"
+    related_title = "Voyagers on the Ocean"
+    root = await import_subject(
+        session, {"id": 14, "type": 2, "name": original, "summary": "A captain sails the sea."}
+    )
+    anilist = await import_media(session, {"id": 15, "title": {"native": original}})
+    related = await import_media(session, {"id": 16, "title": {"native": "Another Work"}})
+    await merge(session, source_id=anilist, target_id=root, method="rule", reason="Same work")
+    (record,) = await fetch(
+        session,
+        "SELECT provider_record_id FROM entity_representation WHERE entity_id=:id AND is_active",
+        {"id": anilist},
+    )
+    (other,) = await fetch(
+        session,
+        """
+        SELECT c.observation_id FROM entity_representation r
+        JOIN provider_current_observation c ON c.provider_record_id=r.provider_record_id
+        WHERE r.entity_id=:id AND r.is_active AND c.schema_name='index.work'
+        """,
+        {"id": related},
+    )
+    await add_names(
+        session,
+        entity_id=anilist,
+        provider_record_id=record.provider_record_id,
+        observation_id=other.observation_id,
+        entries=[(related_title, "en", "alias")],
+    )
+    legacy = await build_bundle(
+        session,
+        root=root,
+        cluster_ids=[str(root), str(anilist)],
+        language="en",
+        for_ai=True,
+        version="v6",
+    )
+    names = {n["text"]: n["id"] for n in legacy["bundle"]["names"]}
+    synopsis = "A voyage beckons across the open water."
+    legacy_id, _ = await submit(
+        session,
+        bundle=legacy["bundle"],
+        proposal=DisplayProposal(
+            title_name_id=names[related_title],
+            description_text=synopsis,
+            description_source_ids=[legacy["bundle"]["descriptions"][0]["id"]],
+            is_machine_generated=True,
+        ),
+        input_hash=legacy["input_hash"],
+        model="test",
+        prompt_version="metadata-v3",
+    )
+    assert await activate(session, entity_id=root, language="en", revision_id=legacy_id)
+    assert (root, "en") not in await published_synopsis_locales(session)
+    current = await metadata_harness.evidence(session, entity_id=root, language="en")
+    assert related_title not in {n["text"] for n in current["bundle"]["names"]}
+
+    @asynccontextmanager
+    async def session_scope():
+        async with session.begin_nested():
+            yield session
+
+    monkeypatch.setattr(metadata_harness, "session_scope", session_scope)
+    model = AsyncMock()
+    monkeypatch.setattr(metadata_harness, "propose_with_model", model)
+    run = await create_run(
+        session,
+        title="Saved synopsis repair",
+        scope="test",
+        key=str(uuid4()),
+        metadata={},
+        kind="admin_enrich",
+    )
+    assert (
+        await metadata_harness.generate(
+            entity_id=root,
+            language="en",
+            run_id=run,
+            before_write=AsyncMock(),
+            publish=True,
+            allow_inference=False,
+            reuse_archived_synopsis=True,
+        )
+        == "published"
+    )
+    model.assert_not_awaited()
+    assert (root, "en") in await published_synopsis_locales(session)
+    (profile,) = await fetch(
+        session,
+        """
+        SELECT r.id,r.title_text,r.description_text,r.prompt_version
+        FROM entity_metadata_publication p JOIN entity_metadata_revision r ON r.id=p.revision_id
+        WHERE p.entity_id=:id AND p.language='en'
+        """,
+        {"id": root},
+    )
+    assert profile.id != legacy_id
+    assert (profile.title_text, profile.description_text, profile.prompt_version) == (
+        original,
+        synopsis,
+        "metadata-v3",
+    )
 
 
 @pytest.mark.asyncio

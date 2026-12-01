@@ -24,7 +24,7 @@ from api.worker.session import session_scope
 from .agent import propose_with_model
 from .bundle import build_bundle
 from .display import DisplayProposal, activate, submit, validate
-from .synopsis_publication import ARCHIVED_BUNDLE, revalidate
+from .synopsis_publication import ARCHIVED_BUNDLE, recover_title, revalidate
 from .work_fields import MAX_FIELDS, FieldChoice
 
 PROMPT_VERSION = "metadata-v7"
@@ -211,6 +211,18 @@ async def generate(
                 raise EvidenceChanged("Work evidence changed before draft publication.")
             return "skipped"
         if publish and reuse_archived_synopsis:
+            recovered = await recover_title(
+                session,
+                entity_id=entity_id,
+                language=language,
+                bundle=bundle,
+                input_hash=fingerprint,
+                before_write=before_write,
+            )
+            if recovered == "published":
+                return "published"
+            if recovered == "evidence_changed":
+                raise EvidenceChanged("Publication changed while recovering a synopsis title.")
             archived = await fetch(
                 session,
                 """

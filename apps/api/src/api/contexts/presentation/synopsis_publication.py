@@ -1,6 +1,8 @@
 """Publish archived model synopses after revalidating their current citations."""
 
-from typing import Any
+from collections.abc import Awaitable, Callable
+from hashlib import sha256
+from typing import Any, Literal
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,10 +11,108 @@ from api.contexts.identity.resolution import cluster_ids, is_active, is_public, 
 from api.db import fetch
 
 from . import published
-from .display import DisplayProposal, publish_revision, validate
+from .display import DisplayProposal, activate, publish_revision, submit, validate
 from .provenance import DESCRIPTION_CHARS
+from .rules import propose
+from .work_fields import FieldChoice
 
 ARCHIVED_BUNDLE = "licensed-private-preview-v1"
+
+
+async def recover_title(
+    session: AsyncSession,
+    *,
+    entity_id: UUID,
+    language: str,
+    bundle: dict[str, Any],
+    input_hash: str,
+    before_write: Callable[[AsyncSession], Awaitable[None]],
+) -> Literal["published", "evidence_changed"] | None:
+    """Keep an existing synopsis whose title reference is no longer publishable."""
+    scope = {"id": entity_id, "language": language}
+    rows = await fetch(
+        session,
+        f"""
+        SELECT profile.* FROM entity_metadata_publication p
+        JOIN entity_metadata_revision profile ON profile.id=p.revision_id
+        JOIN entity_name name ON name.id=profile.title_name_id
+        WHERE p.entity_id=:id AND p.language=:language AND profile.state='approved'
+          AND profile.is_machine_generated AND profile.reviewed_by IS NULL
+          AND profile.description_text<>'' AND NOT ({published.CURRENT_TITLE})
+        """,
+        scope,
+    )
+    if not rows:
+        return None
+    current = rows[0]
+    citations = await fetch(
+        session,
+        """
+        SELECT description_id,evidence_hash FROM entity_metadata_citation
+        WHERE revision_id=:id ORDER BY position
+        """,
+        {"id": current.id},
+    )
+    allowed = {
+        item["id"]: sha256(item["text"].encode("utf-8")).hexdigest()
+        for item in bundle["descriptions"]
+    }
+    if not citations or any(
+        row.description_id not in allowed or allowed[row.description_id] != row.evidence_hash
+        for row in citations
+    ):
+        return None
+    fields = await fetch(
+        session,
+        """
+        SELECT fact_id::text||':'||observation_id::text||':'||item_index::text AS evidence_id,label
+        FROM entity_metadata_field_choice WHERE revision_id=:id ORDER BY position
+        """,
+        {"id": current.id},
+    )
+    names = [item for item in bundle["names"] if item["text"] == current.title_text]
+    title = names[0]["id"] if names else propose(bundle).title_name_id
+    eligible_fields = {item["id"] for item in bundle.get("fields", [])}
+    eligible_covers = {item["asset_id"] for item in bundle["media"]}
+    cover = str(current.cover_asset_id)
+    proposal = DisplayProposal(
+        title_name_id=title,
+        description_text=current.description_text,
+        description_source_ids=[row.description_id for row in citations],
+        cover_asset_id=cover if cover in eligible_covers else None,
+        fields=[
+            FieldChoice(evidence_id=row.evidence_id, label=row.label)
+            for row in fields
+            if row.evidence_id in eligible_fields
+        ],
+        is_machine_generated=True,
+    )
+    if validate(bundle, proposal, language=language):
+        return None
+    await before_write(session)
+    await fetch(session, "SELECT id FROM entity WHERE id=:id FOR NO KEY UPDATE", scope)
+    pointer = await fetch(
+        session,
+        "SELECT revision_id FROM entity_metadata_publication "
+        "WHERE entity_id=:id AND language=:language",
+        scope,
+    )
+    if not pointer or pointer[0].revision_id != current.id:
+        return "evidence_changed"
+    draft, state = await submit(
+        session,
+        bundle=bundle,
+        proposal=proposal,
+        input_hash=input_hash,
+        model=current.model,
+        prompt_version=current.prompt_version,
+        agent_step_id=current.agent_step_id,
+    )
+    if state == "draft" and await activate(
+        session, entity_id=entity_id, language=language, revision_id=draft
+    ):
+        return "published"
+    return "evidence_changed"
 
 
 async def pending(session: AsyncSession, *, limit: int) -> list[Any]:

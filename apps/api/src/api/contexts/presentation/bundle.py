@@ -21,7 +21,7 @@ from .provenance import DESCRIPTION_CHARS, SYNOPSIS_SOURCE, current_rows
 from .summary import entity_summary
 from .work_fields import DETAILED_WORK_TYPES, candidates
 
-BUNDLE_VERSION = "v6"
+BUNDLE_VERSION = "v7"
 
 MAX_NAMES = 20
 MAX_DESCRIPTIONS = 3
@@ -69,7 +69,7 @@ async def _names(
     priority = (
         " (name.is_original OR name.is_official) DESC,"
         " (lower(name.language) = lower(:language)) DESC, name.is_original DESC,"
-        if version == BUNDLE_VERSION
+        if version in {"v6", BUNDLE_VERSION}
         else ""
     )
     rows = await fetch(
@@ -83,10 +83,23 @@ async def _names(
         )
         + AI_SOURCE
         + " AND (NOT :for_ai OR NOT name.is_machine_generated)"
+        + """
+        AND (NOT :primary OR (
+          (name.provider_record_id IS NULL AND name.observation_id IS NULL)
+          OR (record.status='active' AND provider.is_enabled
+              AND name.provider_record_id=observation.provider_record_id)
+        ))
+        """
         + " ORDER BY"
         + priority
         + " name.kind, name.language, name.text, name.id LIMIT :limit",
-        {"ids": cluster, "for_ai": for_ai, "language": language, "limit": MAX_NAMES},
+        {
+            "ids": cluster,
+            "for_ai": for_ai,
+            "language": language,
+            "limit": MAX_NAMES,
+            "primary": version == BUNDLE_VERSION,
+        },
     )
     return [
         {
@@ -166,7 +179,10 @@ async def build_bundle(
         "media": await _media(session, cluster_ids, for_ai=for_ai),
         "ai_evidence": for_ai,
     }
-    if version in {"v4", "v5", BUNDLE_VERSION} and summary["work_type"] in DETAILED_WORK_TYPES:
+    if (
+        version in {"v4", "v5", "v6", BUNDLE_VERSION}
+        and summary["work_type"] in DETAILED_WORK_TYPES
+    ):
         options = await candidates(session, cluster_ids, for_ai=for_ai)
         bundle["fields"] = [
             {key: item[key] for key in ("id", "key", "label", "values", "provider")}

@@ -93,6 +93,9 @@ while a supported source is missing from the identity.
 Approval checks the evidence fingerprint and current identity within the publication
 transaction. The previous approved revision remains available for review. Each
 public read rechecks current source evidence and policy before serving a revision.
+Title choices reference current observations owned by the work's source record.
+Backfill can retain the text and citations of an approved synopsis with an
+outdated title reference by publishing a new revision with a current title.
 The site uses deterministic name, description, and cover selection when a published
 value becomes ineligible.
 
