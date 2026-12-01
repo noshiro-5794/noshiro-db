@@ -29,7 +29,7 @@ async def request_completion(body: dict[str, Any], timeout: float) -> dict[str, 
     if not settings.ai_base_url or not settings.ai_api_key:
         raise AIError("AI_AGENT_API_BASE_URL and AI_AGENT_API_KEY are required")
     if not await provider_available():
-        raise AIError("AI provider is in account-failure cooldown")
+        raise AIError("AI provider is in account-failure cooldown", retryable=True)
     headers = {"Authorization": f"Bearer {settings.ai_api_key}"}
     try:
         async with httpx.AsyncClient(
@@ -82,19 +82,27 @@ def usage_with_cost(model: str, value: Any) -> dict[str, Any]:
 
 
 async def complete_json(
-    *, system: str, payload: dict[str, Any], timeout: float | None = None
+    *,
+    system: str,
+    payload: dict[str, Any],
+    timeout: float | None = None,
+    disable_reasoning: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    body: dict[str, Any] = {
+        "model": settings.ai_model,
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+        "max_tokens": settings.ai_max_output_tokens,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        ],
+    }
+    model = settings.ai_model.lower()
+    if disable_reasoning and ("deepseek-v4" in model or model == "deepseek-flash"):
+        body["thinking"] = {"type": "disabled"}
     data = await request_completion(
-        {
-            "model": settings.ai_model,
-            "temperature": 0,
-            "response_format": {"type": "json_object"},
-            "max_tokens": settings.ai_max_output_tokens,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-            ],
-        },
+        body,
         settings.ai_timeout_seconds if timeout is None else timeout,
     )
     try:
