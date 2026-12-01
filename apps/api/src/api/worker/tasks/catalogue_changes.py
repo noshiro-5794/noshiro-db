@@ -31,7 +31,7 @@ from api.contexts.synchronization.domain import LeaseLost
 from api.db import fetch
 from api.integrations.providers.errors import ProviderError, ProviderRecordRedirected
 from api.shared.ai_availability import provider_available
-from api.worker import anilist_refresh, campaign_imports
+from api.worker import anilist_refresh, campaign_imports, subject_redirects
 from api.worker.candidates import ProviderCandidateService
 from api.worker.runtime import run
 from api.worker.session import session_scope
@@ -117,6 +117,8 @@ async def refresh(change: changes.Change, members: set[UUID]) -> None:
         except ProviderRecordRedirected as error:
             note = f"{label} (redirect to {error.target_id})"
             async with session_scope() as session:
+                await changes.own(session, change)
+                await subject_redirects.apply(session, error)
                 await changes.finish_source_refresh(session, change, source=label, note=note)
             skipped.append(note)
             continue

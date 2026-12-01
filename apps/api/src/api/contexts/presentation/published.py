@@ -5,6 +5,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.contexts.identity.resolution import SOURCE_REDIRECT_METHOD
 from api.db import fetch
 
 from .provenance import DESCRIPTION_CHARS, SYNOPSIS_SOURCE
@@ -107,10 +108,25 @@ async def profile(
     return rows[0] if rows else None
 
 
+async def has_catalogue_match(session: AsyncSession, entity_id: UUID) -> bool:
+    return bool(
+        await fetch(
+            session,
+            """
+            SELECT 1 FROM entity_identity_membership member
+            JOIN entity_merge_event event ON event.id=member.merge_event_id
+            WHERE member.target_entity_id=:id AND member.is_active AND event.method<>:redirect
+            LIMIT 1
+            """,
+            {"id": entity_id, "redirect": SOURCE_REDIRECT_METHOD},
+        )
+    )
+
+
 async def collection_available(
     session: AsyncSession, *, entity_id: UUID, members: list[str], publication: Any = None
 ) -> bool:
-    if len(members) < 2:
+    if len(members) < 2 or not await has_catalogue_match(session, entity_id):
         return False
     if publication is None:
         publication = await profile(session, entity_id=entity_id, members=members, language=None)

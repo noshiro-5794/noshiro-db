@@ -17,8 +17,8 @@ from api.contexts.synchronization import campaign_ai, campaigns, discovery_step,
 from api.contexts.synchronization.discovery_step import positive_int
 from api.contexts.synchronization.domain import PHASES, PROVIDER_NAMESPACES, TERMINAL, LeaseLost
 from api.db import fetch
-from api.integrations.providers.errors import ProviderError
-from api.worker import anilist_refresh, campaign_imports
+from api.integrations.providers.errors import ProviderError, ProviderRecordRedirected
+from api.worker import anilist_refresh, campaign_imports, subject_redirects
 from api.worker.runtime import run
 from api.worker.season_sources import local_today
 from api.worker.session import session_scope
@@ -137,6 +137,23 @@ async def fetch_step(campaign_id: UUID, owner: str, maximum: int | None, deadlin
                 await campaigns.owned(
                     session, campaign_id, owner, phase="fetching", allow_paused=True
                 )
+                if campaign.provider_slug == "bangumi" and isinstance(
+                    error, ProviderRecordRedirected
+                ):
+                    await work_items.owned_item(session, item.id, owner)
+                    target = await subject_redirects.apply(session, error)
+                    if target is not None:
+                        await work_items.succeed(
+                            session,
+                            item.id,
+                            owner,
+                            {
+                                "entity_id": str(target),
+                                "external_id": item.cursor,
+                                "redirected_to": str(error.target_id),
+                            },
+                        )
+                        continue
                 if airing_refresh and isinstance(error, ProviderError) and error.status_code == 429:
                     retry_after = error.retry_after
                     delay = (

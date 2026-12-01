@@ -6,7 +6,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.contexts.identity.resolution import cluster_ids, is_public, resolve
+from api.contexts.identity.resolution import SOURCE_REDIRECT_METHOD, cluster_ids, is_public, resolve
 from api.db import fetch
 
 from . import published
@@ -57,13 +57,15 @@ async def selected_works(
             WHEN 'game' THEN entity.id IN (SELECT entity_id FROM visual_novels)
             ELSE false END
           AND EXISTS (SELECT 1 FROM entity_identity_membership member
-                      WHERE member.target_entity_id=entity.id AND member.is_active)
+                      JOIN entity_merge_event event ON event.id=member.merge_event_id
+                      WHERE member.target_entity_id=entity.id AND member.is_active
+                        AND event.method<>:redirect)
           AND NOT EXISTS (SELECT 1 FROM entity_identity_membership member
                           WHERE member.source_entity_id=entity.id AND member.is_active)
           AND (NOT :saved_only OR entity.id IN (SELECT entity_id FROM saved_roots))
         ORDER BY (entity.id IN (SELECT entity_id FROM saved_roots)) DESC, entity.id
         """,
-        {"saved_only": saved_only, "family": work_family},
+        {"saved_only": saved_only, "family": work_family, "redirect": SOURCE_REDIRECT_METHOD},
     )
     return [row.id for row in rows]
 
@@ -118,7 +120,11 @@ async def existing_synopsis_locales(
 
 async def refresh_work(session: AsyncSession, entity_id: UUID) -> int:
     members = await cluster_ids(session, entity_id)
-    if len(members) < 2 or not await is_public(session, members):
+    if (
+        len(members) < 2
+        or not await is_public(session, members)
+        or not await published.has_catalogue_match(session, entity_id)
+    ):
         return 0
     if await resolve(session, entity_id) != entity_id:
         return 0

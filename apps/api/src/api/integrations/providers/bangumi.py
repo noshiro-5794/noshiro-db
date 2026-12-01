@@ -92,7 +92,9 @@ class BangumiClient:
                 == (origin.scheme, origin.host, origin.port)
                 for hop in (*response.history, response)
             ):
-                raise ProviderRecordRedirected(identifier, target, status_code=first.status_code)
+                raise ProviderRecordRedirected(
+                    identifier, target, status_code=first.status_code, target_payload=data
+                )
 
         data = self._request("GET", path, validate_response=check_redirect)
         if not isinstance(data, dict):

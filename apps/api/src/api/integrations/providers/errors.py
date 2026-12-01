@@ -8,6 +8,8 @@ resolve, or retires a record because the provider was briefly down.
 
 from __future__ import annotations
 
+from typing import Any
+
 
 class ProviderError(RuntimeError):
     """An external catalogue provider refused or failed a request."""
@@ -43,13 +45,22 @@ class ProviderError(RuntimeError):
 class ProviderRecordRedirected(ProviderError):
     """The provider served a different record through an attested redirect."""
 
-    def __init__(self, original_id: int, target_id: int, *, status_code: int) -> None:
+    def __init__(
+        self,
+        original_id: int,
+        target_id: int,
+        *,
+        status_code: int,
+        target_payload: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(
             f"Source record {original_id} redirects to {target_id}.",
             status_code=status_code,
             error_code="record_redirected",
         )
+        self.original_id = original_id
         self.target_id = target_id
+        self.target_payload = target_payload
 
 
 def retry_after_seconds(headers: object) -> float | None:

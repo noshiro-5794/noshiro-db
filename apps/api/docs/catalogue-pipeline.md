@@ -27,6 +27,14 @@ observation is identical to its parsed revision, the mapping run references
 that revision's payload. Only distinct projection data is stored on the
 observation.
 
+Bangumi redirects confirmed by the source response are stored with the original
+and target records and HTTP status. The record links to the archived fetch
+when the source policy permits raw response storage. A resolved redirect keeps
+the old entity URL and library references and excludes its superseded source
+record from current reconciliation. A redirect alone is insufficient for
+collection eligibility. Existing independently sourced identities and
+conflicting library entries stay available for further reconciliation.
+
 ## Identity and relationship read models
 
 An entity has a stable public UUID. Source identities retain their own stable
