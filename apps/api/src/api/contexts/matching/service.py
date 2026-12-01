@@ -14,7 +14,7 @@ from api.contexts.matching.distinct_works import explicitly_distinct
 from api.contexts.matching.domain import MatchProposal, bind_allowed
 from api.contexts.matching.prompt import PROMPT_VERSION, SYSTEM_PROMPT
 from api.db import fetch
-from api.shared.ai import AIError, complete_json
+from api.shared.ai import AIError, AIResponseFormatError, complete_json
 from api.shared.ai_availability import provider_available
 from api.shared.inference import create_run, fail_run, payload_hash, store_result
 from api.worker.candidates import ProviderCandidateService
@@ -359,5 +359,7 @@ async def evaluate(candidate_id: str, *, shadow_only: bool = False) -> str | Non
                 session, candidate, run_id, proposal, evidence_types, shadow_only=shadow_only
             )
     except Exception as error:
+        if isinstance(error, AIResponseFormatError):
+            usage = error.usage
         await fail_run(run_id, error, usage=usage)
         raise

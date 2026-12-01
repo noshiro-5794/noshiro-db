@@ -25,6 +25,14 @@ class AIError(RuntimeError):
         self.retryable = retryable
 
 
+class AIResponseFormatError(AIError):
+    """A metered completion that could not be read as a JSON object."""
+
+    def __init__(self, usage: dict[str, Any]) -> None:
+        super().__init__("AI provider did not return a JSON object")
+        self.usage = usage
+
+
 async def request_completion(body: dict[str, Any], timeout: float) -> dict[str, Any]:
     if not settings.ai_base_url or not settings.ai_api_key:
         raise AIError("AI_AGENT_API_BASE_URL and AI_AGENT_API_KEY are required")
@@ -105,14 +113,15 @@ async def complete_json(
         body,
         settings.ai_timeout_seconds if timeout is None else timeout,
     )
+    usage = usage_with_cost(str(data.get("model") or settings.ai_model), data.get("usage"))
     try:
         content = data["choices"][0]["message"]["content"]
         result = json.loads(content)
     except (KeyError, IndexError, TypeError, ValueError) as error:
-        raise AIError("AI provider did not return a JSON object") from error
+        raise AIResponseFormatError(usage) from error
     if not isinstance(result, dict):
-        raise AIError("AI provider did not return a JSON object")
-    return result, usage_with_cost(str(data.get("model") or settings.ai_model), data.get("usage"))
+        raise AIResponseFormatError(usage)
+    return result, usage
 
 
 @dataclass(frozen=True, slots=True)

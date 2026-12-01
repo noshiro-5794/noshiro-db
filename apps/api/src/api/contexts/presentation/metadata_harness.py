@@ -17,7 +17,7 @@ from api.contexts.matching.catalogue_candidates import (
     pending_counterparts,
 )
 from api.db import fetch
-from api.shared.ai import AIError
+from api.shared.ai import AIError, AIResponseFormatError
 from api.shared.inference import create_run, fail_run, payload_hash, store_result
 from api.worker.session import session_scope
 
@@ -27,7 +27,7 @@ from .display import DisplayProposal, activate, submit, validate
 from .synopsis_publication import ARCHIVED_BUNDLE, revalidate
 from .work_fields import MAX_FIELDS, FieldChoice
 
-PROMPT_VERSION = "metadata-v5"
+PROMPT_VERSION = "metadata-v6"
 MAX_VALIDATION_FAILURES = 2
 type AutomaticGenerationState = Literal["ready", "awaiting_identity", "no_eligible_identity"]
 
@@ -264,6 +264,7 @@ async def generate(
             WHERE input_hash=:hash AND use_case='metadata_draft' AND status='failed'
               AND prompt_version=:prompt_version AND model=:model
               AND (error LIKE 'MetadataRejected:%'
+                OR error LIKE 'AIResponseFormatError:%'
                 OR error LIKE 'ValueError: description %'
                 OR error='ValueError: No synopsis was generated from the available evidence.')
             LIMIT :limit
@@ -298,12 +299,14 @@ async def generate(
         if errors := validate(bundle, proposal, language=language):
             raise MetadataRejected(" ".join(errors))
     except Exception as error:
+        if isinstance(error, AIResponseFormatError):
+            usage = error.usage
         await fail_run(inference, error, usage=usage)
         async with session_scope() as session:
             await agent_runs.finish_step(session, step_id, None, error=str(error))
         if publish and retryable_provider_error(error):
             raise
-        if isinstance(error, MetadataRejected):
+        if isinstance(error, (MetadataRejected, AIResponseFormatError)):
             if len(failures) + 1 >= MAX_VALIDATION_FAILURES:
                 return "rejected"
             if publish:

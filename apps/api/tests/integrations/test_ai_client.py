@@ -81,6 +81,24 @@ async def test_invalid_json_output_is_terminal(monkeypatch, configure, body):
 
 
 @pytest.mark.asyncio
+async def test_malformed_structured_completion_preserves_usage(monkeypatch, configure):
+    client_factory(
+        monkeypatch,
+        httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": '{"unfinished":'}}],
+                "usage": {"prompt_tokens": 102, "completion_tokens": 11},
+            },
+        ),
+    )
+    with pytest.raises(ai.AIResponseFormatError) as raised:
+        await ai.complete_json(system="system", payload={})
+    assert raised.value.usage["input_tokens"] == 102
+    assert raised.value.usage["output_tokens"] == 11
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model,expected",
     [

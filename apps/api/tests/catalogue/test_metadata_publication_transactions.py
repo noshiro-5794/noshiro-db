@@ -18,7 +18,7 @@ from api.contexts.presentation.synopsis_publication import ARCHIVED_BUNDLE
 from api.contexts.presentation.work_fields import FieldChoice
 from api.db import fetch
 from api.shared import inference
-from api.shared.ai import AIError
+from api.shared.ai import AIError, AIResponseFormatError
 from api.worker.mal_import import import_anime
 from api.worker.subject_import import import_subject
 
@@ -203,7 +203,10 @@ async def test_metadata_without_permitted_synopsis_is_published(
 
 
 @pytest.mark.asyncio
-async def test_repeated_rejected_metadata_waits_for_new_evidence(bangumi_session, monkeypatch):
+@pytest.mark.parametrize("malformed", [False, True])
+async def test_repeated_rejected_metadata_waits_for_new_evidence(
+    bangumi_session, monkeypatch, malformed
+):
     session = bangumi_session
     await fetch(session, "UPDATE provider SET ai_usage_policy='allowed' RETURNING id", {})
     subject = {"id": 900, "type": 2, "name": "Example", "summary": "A pilot goes to sea."}
@@ -228,6 +231,8 @@ async def test_repeated_rejected_metadata_waits_for_new_evidence(bangumi_session
     async def proposal(bundle, *, repair):
         with pytest.raises(metadata_harness.MetadataInProgress):
             await metadata_harness.generate(**args)
+        if malformed:
+            raise AIResponseFormatError({"input_tokens": 120, "output_tokens": 28})
         return DisplayProposal(
             title_name_id=bundle["names"][0]["id"],
             description_text="The protagonist sails aboard 999 ships.",
@@ -258,7 +263,8 @@ async def test_repeated_rejected_metadata_waits_for_new_evidence(bangumi_session
         session,
         """
         SELECT input_tokens,output_tokens,input_metadata->'validation_retry' FROM ai_run
-        WHERE use_case='metadata_draft' AND status='failed' AND error LIKE 'MetadataRejected:%'
+        WHERE use_case='metadata_draft' AND status='failed'
+          AND (error LIKE 'MetadataRejected:%' OR error LIKE 'AIResponseFormatError:%')
         ORDER BY created_at,id
         """,
         {},
