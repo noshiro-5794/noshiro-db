@@ -188,8 +188,12 @@ async def build_bundle(
             {key: item[key] for key in ("id", "key", "label", "values", "provider")}
             for item in options
         ]
-    canonical = json.dumps(bundle, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return {
         "bundle": bundle,
-        "input_hash": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        "input_hash": bundle_fingerprint(bundle),
     }
+
+
+def bundle_fingerprint(bundle: dict[str, Any]) -> str:
+    canonical = json.dumps(bundle, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()

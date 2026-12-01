@@ -27,17 +27,17 @@ from api.worker.subject_import import import_subject
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("refresh_description", [False, True])
 async def test_recover_synopsis_whose_title_came_from_a_related_observation(
-    bangumi_session, register_provider, monkeypatch
+    bangumi_session, register_provider, monkeypatch, refresh_description
 ):
     session = bangumi_session
     await register_provider("anilist", "AniList")
     await fetch(session, "UPDATE provider SET ai_usage_policy='allowed' RETURNING id", {})
     original = "Ocean Voyagers"
     related_title = "Voyagers on the Ocean"
-    root = await import_subject(
-        session, {"id": 14, "type": 2, "name": original, "summary": "A captain sails the sea."}
-    )
+    subject = {"id": 14, "type": 2, "name": original, "summary": "A captain sails the sea."}
+    root = await import_subject(session, subject)
     anilist = await import_media(session, {"id": 15, "title": {"native": original}})
     related = await import_media(session, {"id": 16, "title": {"native": "Another Work"}})
     await merge(session, source_id=anilist, target_id=root, method="rule", reason="Same work")
@@ -87,8 +87,13 @@ async def test_recover_synopsis_whose_title_came_from_a_related_observation(
     )
     assert await activate(session, entity_id=root, language="en", revision_id=legacy_id)
     assert (root, "en") not in await published_synopsis_locales(session)
+    if refresh_description:
+        await import_subject(session, {**subject, "name_cn": "Ocean Voyage"})
     current = await metadata_harness.evidence(session, entity_id=root, language="en")
     assert related_title not in {n["text"] for n in current["bundle"]["names"]}
+    if refresh_description:
+        former_citation = legacy["bundle"]["descriptions"][0]["id"]
+        assert former_citation not in {row["id"] for row in current["bundle"]["descriptions"]}
 
     @asynccontextmanager
     async def session_scope():

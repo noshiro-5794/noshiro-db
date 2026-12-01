@@ -1,7 +1,6 @@
 """Publish archived model synopses after revalidating their current citations."""
 
 from collections.abc import Awaitable, Callable
-from hashlib import sha256
 from typing import Any, Literal
 from uuid import UUID
 
@@ -11,7 +10,8 @@ from api.contexts.identity.resolution import cluster_ids, is_active, is_public, 
 from api.db import fetch
 
 from . import published
-from .display import DisplayProposal, activate, publish_revision, submit, validate
+from .bundle import build_bundle, bundle_fingerprint
+from .display import DisplayProposal, publish_revision, submit, validate
 from .provenance import DESCRIPTION_CHARS
 from .rules import propose
 from .work_fields import FieldChoice
@@ -24,7 +24,6 @@ async def recover_title(
     *,
     entity_id: UUID,
     language: str,
-    bundle: dict[str, Any],
     input_hash: str,
     before_write: Callable[[AsyncSession], Awaitable[None]],
 ) -> Literal["published", "evidence_changed"] | None:
@@ -33,7 +32,10 @@ async def recover_title(
     rows = await fetch(
         session,
         f"""
-        SELECT profile.* FROM entity_metadata_publication p
+        SELECT profile.*,
+            (SELECT count(*) FROM entity_metadata_citation c WHERE c.revision_id=profile.id)
+              AS citation_count
+        FROM entity_metadata_publication p
         JOIN entity_metadata_revision profile ON profile.id=p.revision_id
         JOIN entity_name name ON name.id=profile.title_name_id
         WHERE p.entity_id=:id AND p.language=:language AND profile.state='approved'
@@ -45,23 +47,58 @@ async def recover_title(
     if not rows:
         return None
     current = rows[0]
+    await before_write(session)
+    await fetch(session, "SELECT id FROM entity WHERE id=:id FOR NO KEY UPDATE", scope)
+    pointer = await fetch(
+        session,
+        "SELECT revision_id FROM entity_metadata_publication "
+        "WHERE entity_id=:id AND language=:language",
+        scope,
+    )
+    if not pointer or pointer[0].revision_id != current.id:
+        return "evidence_changed"
+    members = await cluster_ids(session, entity_id)
+    if await resolve(session, entity_id) != entity_id or not await is_public(session, members):
+        return "evidence_changed"
+    fresh = await build_bundle(
+        session,
+        root=entity_id,
+        cluster_ids=sorted(map(str, members)),
+        language=language,
+        for_ai=True,
+    )
+    if fresh["input_hash"] != input_hash:
+        return "evidence_changed"
     citations = await fetch(
         session,
-        """
-        SELECT description_id,evidence_hash FROM entity_metadata_citation
-        WHERE revision_id=:id ORDER BY position
+        f"""
+        SELECT archived.entity_id,current_description.id,current_description.language,
+               left(current_description.text,{DESCRIPTION_CHARS}) AS text,
+               current_description.is_official
+        {published.CITATION_SOURCES.format(machine="true")}
+        WHERE citation.revision_id=:id ORDER BY citation.position
         """,
         {"id": current.id},
     )
-    allowed = {
-        item["id"]: sha256(item["text"].encode("utf-8")).hexdigest()
-        for item in bundle["descriptions"]
-    }
-    if not citations or any(
-        row.description_id not in allowed or allowed[row.description_id] != row.evidence_hash
-        for row in citations
+    if (
+        not citations
+        or len(citations) != current.citation_count
+        or any(row.id is None or row.entity_id not in members for row in citations)
     ):
         return None
+    bundle = fresh["bundle"]
+    descriptions = {item["id"]: item for item in bundle["descriptions"]}
+    for row in citations:
+        descriptions.setdefault(
+            row.id,
+            {
+                "id": row.id,
+                "text": row.text,
+                "language": row.language,
+                "is_official": row.is_official,
+            },
+        )
+    bundle["descriptions"] = list(descriptions.values())
     fields = await fetch(
         session,
         """
@@ -78,7 +115,7 @@ async def recover_title(
     proposal = DisplayProposal(
         title_name_id=title,
         description_text=current.description_text,
-        description_source_ids=[row.description_id for row in citations],
+        description_source_ids=[row.id for row in citations],
         cover_asset_id=cover if cover in eligible_covers else None,
         fields=[
             FieldChoice(evidence_id=row.evidence_id, label=row.label)
@@ -89,26 +126,16 @@ async def recover_title(
     )
     if validate(bundle, proposal, language=language):
         return None
-    await before_write(session)
-    await fetch(session, "SELECT id FROM entity WHERE id=:id FOR NO KEY UPDATE", scope)
-    pointer = await fetch(
-        session,
-        "SELECT revision_id FROM entity_metadata_publication "
-        "WHERE entity_id=:id AND language=:language",
-        scope,
-    )
-    if not pointer or pointer[0].revision_id != current.id:
-        return "evidence_changed"
     draft, state = await submit(
         session,
         bundle=bundle,
         proposal=proposal,
-        input_hash=input_hash,
+        input_hash=bundle_fingerprint(bundle),
         model=current.model,
         prompt_version=current.prompt_version,
         agent_step_id=current.agent_step_id,
     )
-    if state == "draft" and await activate(
+    if state == "draft" and await publish_revision(
         session, entity_id=entity_id, language=language, revision_id=draft
     ):
         return "published"

@@ -40,7 +40,8 @@ CITATION_SOURCES = f"""
     FROM entity_metadata_citation citation
     JOIN entity_description archived ON archived.id=citation.description_id
     LEFT JOIN LATERAL (
-        SELECT description.text FROM entity_description description
+        SELECT description.id,description.text,description.language,description.is_official
+        FROM entity_description description
         LEFT JOIN provider_record record ON record.id=description.provider_record_id
         LEFT JOIN provider_namespace ns ON ns.id=record.namespace_id
         LEFT JOIN provider ON provider.id=ns.provider_id

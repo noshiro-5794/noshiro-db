@@ -215,7 +215,6 @@ async def generate(
                 session,
                 entity_id=entity_id,
                 language=language,
-                bundle=bundle,
                 input_hash=fingerprint,
                 before_write=before_write,
             )

@@ -96,6 +96,8 @@ public read rechecks current source evidence and policy before serving a revisio
 Title choices reference current observations owned by the work's source record.
 Backfill can retain the text and citations of an approved synopsis with an
 outdated title reference by publishing a new revision with a current title.
+It rechecks each citation against the current source by content digest, including
+evidence outside the description list selected for new model requests.
 The site uses deterministic name, description, and cover selection when a published
 value becomes ineligible.
 
