@@ -117,6 +117,13 @@ Bangumi anime projections prefer the declared episode count in `eps`, with
 `total_episodes` as a fallback when no count is declared. The fact records
 which field supplied the value. When the two counts disagree, an exact-source
 bind uses corroborating counts from both AniList and MyAnimeList.
+When a complete Bangumi collection identifies specials included in the declared
+count, reconciliation can use its regular episodes. It requires an established
+AniList–MyAnimeList identity with the same original title, regular episode
+count, media format and premiere-to-finale dates. A one-day shift at both ends
+requires an after-midnight broadcast on the corroborating MyAnimeList entry.
+The identity decision references the episode collection and three current work
+observations.
 Run `uv run python -m scripts.reproject_bangumi_episode_counts` to preview
 repairs from current stored revisions. Add `--apply` to run the current mapper
 against those revisions and preserve the original source timestamps.

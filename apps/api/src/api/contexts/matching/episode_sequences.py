@@ -126,7 +126,9 @@ def title_key(title: str) -> str:
     return SUFFIX.sub("", value).rstrip(" -:\u2013\u2014")
 
 
-def episode_dates(row: Any, *, today: date, allow_same_day: bool = False) -> tuple[date, ...]:
+def episode_dates(
+    row: Any, *, today: date, allow_same_day: bool = False, expected_count: int | None = None
+) -> tuple[date, ...]:
     if not isinstance(row.episodes, list):
         return ()
     timezone = AIRING_ZONES.get(row.country)
@@ -159,7 +161,7 @@ def episode_dates(row: Any, *, today: date, allow_same_day: bool = False) -> tup
         if number <= 0 or number in slots or day >= today:
             return ()
         slots[number] = day
-    if len(slots) != row.episode_count or not slots:
+    if len(slots) != (row.episode_count if expected_count is None else expected_count) or not slots:
         return ()
     numbers = sorted(slots)
     if (row.provider == "anilist" and numbers[0] != 1) or numbers[-1] - numbers[0] + 1 != len(

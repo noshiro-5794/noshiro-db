@@ -15,6 +15,7 @@ from api.contexts.synchronization.domain import LeaseLost
 from api.db import fetch
 from api.integrations.providers.errors import ProviderError, ProviderRecordRedirected
 from api.worker.anilist_import import import_media
+from api.worker.bangumi_episodes import import_episodes
 from api.worker.mal_import import import_anime
 from api.worker.subject_import import import_subject
 from api.worker.tasks import catalogue_changes as catalogue_tasks
@@ -745,3 +746,86 @@ async def test_current_full_title_evidence_uses_all_three_sources(
         {"policy": catalogue_reconciliation.ATTESTED_TITLE_POLICY},
     )
     assert proof.value["attested_title"] == expected_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "variant", ["complete", "partial", "extra_regular", "daytime", "different_end", "competitor"]
+)
+async def test_bangumi_specials_require_current_corroborated_regular_episodes(
+    bangumi_session, register_provider, variant
+):
+    session = bangumi_session
+    await register_provider("anilist", "AniList")
+    await register_provider("mal", "MyAnimeList")
+    title = "Midnight Detective Club"
+    ending = 10 if variant == "different_end" else 9
+    ani = await import_media(
+        session,
+        {
+            "id": 351,
+            "title": {"native": title},
+            "startDate": {"year": 2020, "month": 10, "day": 2},
+            "endDate": {"year": 2020, "month": 10, "day": ending},
+            "format": "TV",
+            "episodes": 2,
+        },
+    )
+    mal = await import_anime(
+        session,
+        {
+            "id": 352,
+            "title": title,
+            "alternative_titles": {"ja": title},
+            "start_date": "2020-10-02",
+            "end_date": f"2020-10-{ending:02d}",
+            "num_episodes": 2,
+            "media_type": "tv",
+            "broadcast": {
+                "start_time": "22:00" if variant == "daytime" else "00:30",
+                "day_of_the_week": "friday",
+            },
+        },
+    )
+    await merge(session, source_id=mal, target_id=ani, method="rule", reason="Same work")
+    item = {
+        "id": 353,
+        "type": 2,
+        "name": title,
+        "date": "2020-10-01",
+        "eps": 3,
+        "total_episodes": 3,
+        "platform": "TV",
+    }
+    bgm = await import_subject(session, item)
+    episodes = [
+        {"id": 1, "sort": 1, "type": 0, "airdate": "2020-10-01"},
+        {"id": 2, "sort": 2, "type": 0, "airdate": "2020-10-08"},
+        {"id": 3, "sort": 3, "type": int(variant != "extra_regular"), "airdate": "2020-12-08"},
+    ]
+    await import_episodes(session, bgm, "353", episodes, complete=variant != "partial")
+    if variant == "competitor":
+        await import_subject(session, {**item, "id": 354})
+
+    pairs = await catalogue_reconciliation.discover(session, saved_only=False)
+    if variant != "complete":
+        assert not pairs
+        return
+
+    (pair,) = pairs
+    assert {pair.left_id, pair.right_id} == {bgm, ani}
+    assert pair.regular_count == 2 and pair.date_offset == -1
+    async with session.begin_nested() as preview:
+        assert await catalogue_reconciliation.apply_match(session, pair) == "bound"
+        (proof,) = await fetch(
+            session,
+            "SELECT e.value FROM match_candidate c JOIN match_evidence e ON e.candidate_id=c.id"
+            " WHERE c.policy_version=:policy",
+            {"policy": catalogue_reconciliation.REGULAR_EPISODE_POLICY},
+        )
+        assert proof.value["episode_observation"] == str(pair.episode_observation)
+        assert proof.value["regular_episode_count"] == 2
+        await preview.rollback()
+
+    await import_episodes(session, bgm, "353", episodes[:2], complete=False)
+    assert await catalogue_reconciliation.apply_match(session, pair) == "conflict"

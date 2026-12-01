@@ -8,6 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.contexts.index import resolution
 from api.contexts.matching.distinct_works import explicitly_distinct
+from api.contexts.matching.regular_episodes import SOURCES as REGULAR_EPISODE_SOURCES
+from api.contexts.matching.regular_episodes import coverage_parameters
 from api.db import fetch
 
 POLICY = "source-signature-v1"
@@ -15,6 +17,7 @@ SITE_POLICY = "official-site-signature-v1"
 CONSENSUS_POLICY = "three-source-signature-v1"
 BROADCAST_DATE_POLICY = "broadcast-date-signature-v1"
 ATTESTED_TITLE_POLICY = "attested-title-signature-v1"
+REGULAR_EPISODE_POLICY = "regular-episode-signature-v1"
 REASON = (
     "Unique original title and exact date match across sources. "
     "Anime entries also have equal episode counts."
@@ -36,6 +39,11 @@ ATTESTED_TITLE_REASON = (
     "Current AniList, MyAnimeList and Bangumi records attest the same full title, "
     "premiere date and episode count with compatible media formats. AniList and MyAnimeList "
     "already share an identity."
+)
+REGULAR_EPISODE_REASON = (
+    "Complete Bangumi episodes distinguish the regular run from specials. "
+    "AniList and MyAnimeList share an identity and corroborate the full original title, "
+    "regular episode count, and start and end dates with the same broadcast-date offset."
 )
 
 _LATIN_TITLE_CHARS = digits + ascii_letters
@@ -301,13 +309,15 @@ unique_signatures AS MATERIALIZED (
            a.provider AS a_provider,b.provider AS b_provider,
            nullif(a.site,'') AS official_site,
            NULL::uuid AS corroborating_entity,NULL::uuid AS corroborating_observation,
-           false AS overnight_broadcast,NULL::text AS attested_title
+           false AS overnight_broadcast,NULL::text AS attested_title,
+           NULL::uuid AS episode_observation,NULL::integer AS regular_count,
+           NULL::integer AS date_offset
     FROM unique_signatures a JOIN unique_signatures b USING(work_type,title,date,episodes,site)
     WHERE a.provider<>b.provider AND a.entity_id<b.entity_id AND a.root<>b.root
       AND NOT (a.needs_episode_corroboration OR b.needs_episode_corroboration)
     UNION
     SELECT a.entity_id,b.entity_id,a.root,b.root,a.observation_id,b.observation_id,
-           a.provider,b.provider,NULL,m.entity_id,m.observation_id,false,NULL
+           a.provider,b.provider,NULL,m.entity_id,m.observation_id,false,NULL,NULL,NULL,NULL
     FROM corroborated c JOIN signatures a USING(folded_title,date,episodes)
     JOIN signatures b USING(folded_title,date,episodes)
     JOIN signatures m USING(folded_title,date,episodes)
@@ -316,12 +326,17 @@ unique_signatures AS MATERIALIZED (
       AND b.root=m.root AND a.root<>b.root
     UNION
     SELECT bangumi_id,anilist_id,bangumi_root,anilist_root,bangumi_observation,anilist_observation,
-           'bangumi','anilist',NULL,mal_id,mal_observation,true,NULL
+           'bangumi','anilist',NULL,mal_id,mal_observation,true,NULL,NULL,NULL,-1
     FROM overnight_broadcasts
     UNION
     SELECT bangumi_id,anilist_id,bangumi_root,anilist_root,bangumi_observation,anilist_observation,
-           'bangumi','anilist',NULL,mal_id,mal_observation,false,attested_title
+           'bangumi','anilist',NULL,mal_id,mal_observation,false,attested_title,NULL,NULL,NULL
     FROM catalogue_attested_matches
+    UNION
+    SELECT bangumi_id,anilist_id,bangumi_root,anilist_root,bangumi_observation,anilist_observation,
+           'bangumi','anilist',NULL,mal_id,mal_observation,false,attested_title,
+           episode_observation,regular_count,date_offset
+    FROM regular_episode_matches
 ), candidate_roots(root) AS MATERIALIZED (
     SELECT a_root FROM source_pairs
     UNION
@@ -359,13 +374,14 @@ SELECT DISTINCT ON (least(a_root,b_root),greatest(a_root,b_root))
     CASE WHEN a_id<b_id THEN b_observation ELSE a_observation END AS right_observation,
     (a_root IN (SELECT root FROM saved) OR b_root IN (SELECT root FROM saved)) AS saved,
     official_site,corroborating_entity,corroborating_observation,overnight_broadcast,attested_title,
+    episode_observation,regular_count,date_offset,
     b_id AS corroborating_partner
 FROM pairs
 WHERE (NOT :saved_only OR a_root IN (SELECT root FROM saved) OR b_root IN (SELECT root FROM saved))
   AND NOT EXISTS (SELECT 1 FROM ambiguous WHERE source_root=a_root AND target_provider=b_provider)
   AND NOT EXISTS (SELECT 1 FROM ambiguous WHERE source_root=b_root AND target_provider=a_provider)
 ORDER BY least(a_root,b_root),greatest(a_root,b_root),
-         attested_title NULLS FIRST,overnight_broadcast,
+         episode_observation NULLS FIRST,attested_title NULLS FIRST,overnight_broadcast,
          (corroborating_observation IS NOT NULL) DESC,official_site NULLS LAST,
          left_id,right_id,left_observation,right_observation
 """
@@ -430,8 +446,9 @@ async def discover(session: AsyncSession, *, saved_only: bool) -> list[Any]:
         session,
         f"{_ROOTS}, signatures AS NOT MATERIALIZED (SELECT * FROM catalogue_signatures), "
         "exclusive_site_owners AS NOT MATERIALIZED (SELECT * FROM catalogue_site_owners), "
+        f"regular_episode_matches AS MATERIALIZED ({REGULAR_EPISODE_SOURCES}), "
         f"{_PAIRS}",
-        {"saved_only": saved_only},
+        {"saved_only": saved_only, "coverage": await coverage_parameters(session)},
     )
     return sorted(rows, key=lambda row: not row.saved)
 
@@ -464,6 +481,9 @@ async def apply_match(session: AsyncSession, row: Any) -> str:
             policy, reason = BROADCAST_DATE_POLICY, BROADCAST_DATE_REASON
         if row.attested_title:
             policy, reason = ATTESTED_TITLE_POLICY, ATTESTED_TITLE_REASON
+        if row.episode_observation:
+            observations.append(row.episode_observation)
+            policy, reason = REGULAR_EPISODE_POLICY, REGULAR_EPISODE_REASON
     checks = await fetch(
         session,
         """
@@ -471,6 +491,8 @@ async def apply_match(session: AsyncSession, row: Any) -> str:
           SELECT current.observation_id FROM provider_current_observation current
           JOIN provider_record record ON record.id=current.provider_record_id
             AND record.status='active'
+          JOIN provider_namespace namespace ON namespace.id=record.namespace_id
+          JOIN provider provider ON provider.id=namespace.provider_id AND provider.is_enabled
           WHERE current.observation_id=ANY(:observations)
           ORDER BY current.observation_id FOR SHARE OF current
         ), sources AS (
@@ -526,6 +548,8 @@ async def apply_match(session: AsyncSession, row: Any) -> str:
                         'official_site',CAST(:site AS text),
                         'corroborating_observation',CAST(:corroboration AS uuid),
                         'attested_title',CAST(:title AS text),
+                        'episode_observation',CAST(:episode_observation AS uuid),
+                        'regular_episode_count',CAST(:regular_count AS integer),
                         'bangumi_date_offset_days',CAST(:date_offset AS integer))),1,now(),now())
                 RETURNING id
                 """,
@@ -536,7 +560,9 @@ async def apply_match(session: AsyncSession, row: Any) -> str:
                     "site": row.official_site,
                     "corroboration": row.corroborating_observation,
                     "title": row.attested_title,
-                    "date_offset": -1 if row.overnight_broadcast else None,
+                    "episode_observation": row.episode_observation,
+                    "regular_count": row.regular_count,
+                    "date_offset": row.date_offset,
                 },
             )
             await resolution.decide(
