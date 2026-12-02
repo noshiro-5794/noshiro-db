@@ -16,7 +16,7 @@ from api.contexts.matching.catalogue_candidates import (
     GAME_SOURCES,
     pending_counterparts,
 )
-from api.contexts.matching.service import evaluate
+from api.contexts.matching.service import active_automatic_policy, evaluate
 from api.contexts.presentation.catalogue_refresh import LANGUAGES, existing_synopsis_locales
 from api.contexts.presentation.metadata_harness import (
     MetadataInProgress,
@@ -155,42 +155,72 @@ async def refresh(change: changes.Change, members: set[UUID]) -> None:
         )
 
 
-async def match(change: changes.Change, members: set[UUID], work_type: str) -> None:
+async def match(change: changes.Change, root: UUID, members: set[UUID], work_type: str) -> None:
+    backfill = change.trigger == "metadata_backfill"
     async with session_scope() as session:
         await changes.own(session, change)
-        await discover(session, members, work_type)
-        pending = await pending_counterparts(session, members, work_type)
-        if not pending:
+        if backfill and await ready_for_automatic_generation(session, root):
             await changes.finish_phase(session, change, following="display")
             return
-    if settings.ai_base_url and settings.ai_api_key and await provider_available():
+        policy = await active_automatic_policy(session)
+        if backfill and policy is None:
+            await defer_identity(session, change)
+            return
+        if not backfill:
+            await discover(session, members, work_type)
+        pending = await pending_counterparts(session, members, work_type)
+        if not pending:
+            if backfill:
+                await defer_identity(session, change)
+            else:
+                await changes.finish_phase(session, change, following="display")
+            return
+    allow_inference = (
+        bool(settings.ai_base_url and settings.ai_api_key) and await provider_available()
+    )
+    if policy is not None:
+        eligible = [
+            row
+            for row in pending
+            if row.policy_version == policy.policy_version
+            and row.score >= policy.minimum_score
+            and row.runner_up_margin >= policy.minimum_margin
+        ]
+        uncached = []
+        for candidate in eligible:
+            if not await evaluate(str(candidate.id), allow_inference=False):
+                uncached.append(candidate)
+        if allow_inference:
+            for candidate in uncached[: 1 if backfill else 3]:
+                await evaluate(str(candidate.id))
+    elif allow_inference:
         for candidate in [row for row in pending if not row.evaluated][:3]:
             await evaluate(str(candidate.id))
     async with session_scope() as session:
-        root = await resolve(session, change.entity_id)
-        if root is not None and not await pending_counterparts(
-            session, await cluster_ids(session, root), work_type
-        ):
+        current = await resolve(session, change.entity_id)
+        settled = current is not None and (
+            await ready_for_automatic_generation(session, current)
+            if backfill
+            else not await pending_counterparts(
+                session, await cluster_ids(session, current), work_type
+            )
+        )
+        if settled:
             await changes.finish_phase(session, change, following="display")
             return
-        await changes.finish_phase(
-            session, change, following="match", note="Awaiting identity decisions", delay=3600
-        )
+        await defer_identity(session, change)
 
 
-async def wait_for_backfill_identity(
-    session: AsyncSession, change: changes.Change, root: UUID
-) -> None:
-    if await ready_for_automatic_generation(session, root):
-        await changes.finish_phase(session, change, following="display")
-    else:
-        await changes.finish_phase(
-            session,
-            change,
-            following="match",
-            note="Awaiting identity decisions",
-            delay=min(86400, 3600 * (2 ** min(change.attempts, 5))),
-        )
+async def defer_identity(session: AsyncSession, change: changes.Change) -> None:
+    await changes.finish_phase(
+        session,
+        change,
+        following="match",
+        note="Awaiting identity decisions",
+        delay=min(86400, 3600 * (2 ** min(change.attempts, 5)))
+        if change.trigger == "metadata_backfill"
+        else 3600,
+    )
 
 
 async def display(change: changes.Change, root: UUID) -> None:
@@ -329,13 +359,10 @@ async def process(change: changes.Change) -> None:
         if work_type not in {"anime", "galgame", "game"} or not await is_public(session, members):
             await changes.finish_phase(session, change, following="complete", note="Out of scope")
             return
-        if change.phase == "match" and change.trigger == "metadata_backfill":
-            await wait_for_backfill_identity(session, change, root)
-            return
     if change.phase == "refresh":
         await refresh(change, members)
     elif change.phase == "match":
-        await match(change, members, work_type)
+        await match(change, root, members, work_type)
     elif change.phase == "display":
         await display(change, root)
 

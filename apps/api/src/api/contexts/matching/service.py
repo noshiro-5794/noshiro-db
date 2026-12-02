@@ -74,6 +74,24 @@ async def automatic_policy_ready(session: AsyncSession, policy: Any, version: st
     )
 
 
+async def active_automatic_policy(session: AsyncSession) -> Any | None:
+    rows = await fetch(
+        session, "SELECT * FROM ai_policy WHERE use_case=:use_case", {"use_case": USE_CASE}
+    )
+    if rows and await automatic_policy_ready(session, rows[0], rows[0].policy_version):
+        return rows[0]
+    return None
+
+
+async def defer_proposal(session: AsyncSession, proposal_id: Any, reason: str) -> None:
+    await fetch(
+        session,
+        "UPDATE ai_proposal SET policy_reason=:reason WHERE id=:id"
+        " AND policy_reason IS DISTINCT FROM :reason RETURNING id",
+        {"id": proposal_id, "reason": reason},
+    )
+
+
 async def apply_policy(
     session: AsyncSession,
     candidate: Any,
@@ -89,20 +107,27 @@ async def apply_policy(
         return
     ready = await automatic_policy_ready(session, policy, candidate.policy_version)
     if not ready:
-        await fetch(
+        await defer_proposal(
             session,
-            """
-            UPDATE ai_proposal SET policy_reason = :reason WHERE id = :id RETURNING id
-        """,
-            {
-                "id": proposal_id,
-                "reason": "Shadow proposal only; policy is disabled, version-mismatched, "
-                "or has not passed its production evaluation gate.",
-            },
+            proposal_id,
+            "Shadow proposal only; policy is disabled, version-mismatched, "
+            "or has not passed its production evaluation gate.",
         )
         return
-    left = await resolution.cluster_ids(session, candidate.left_entity_id)
-    right = await resolution.cluster_ids(session, candidate.right_entity_id)
+    endpoints = (candidate.left_entity_id, candidate.right_entity_id)
+    roots = [await resolution.resolve(session, identifier) for identifier in endpoints]
+    if roots[0] == roots[1]:
+        await defer_proposal(session, proposal_id, "Candidate already resolves to one work.")
+        return
+    await fetch(
+        session,
+        "SELECT id FROM entity WHERE id=ANY(:roots) ORDER BY id FOR UPDATE",
+        {"roots": roots},
+    )
+    if roots != [await resolution.resolve(session, identifier) for identifier in endpoints]:
+        await defer_proposal(session, proposal_id, "Identity changed during application.")
+        return
+    left, right = [await resolution.cluster_ids(session, root) for root in roots]
     types = await fetch(
         session,
         "SELECT entity_id, work_type FROM work WHERE entity_id = ANY(:ids)",
@@ -117,11 +142,34 @@ async def apply_policy(
     conflicts = await fetch(
         session,
         """
-        SELECT 1 FROM user_library_entry a JOIN user_library_entry b ON a.user_id = b.user_id
-        WHERE a.entity_id = :left AND b.entity_id = :right LIMIT 1
+        WITH sources AS (
+            SELECT DISTINCT namespace.provider_id,representation.entity_id=ANY(:left) AS lhs
+            FROM entity_representation representation
+            JOIN provider_record record ON record.id=representation.provider_record_id
+              AND record.status='active'
+            JOIN provider_namespace namespace ON namespace.id=record.namespace_id
+            WHERE representation.is_active
+              AND (representation.entity_id=ANY(:left) OR representation.entity_id=ANY(:right))
+        )
+        SELECT EXISTS (SELECT 1 FROM sources GROUP BY provider_id HAVING count(*)>1)
+            OR EXISTS (
+                SELECT 1 FROM match_candidate c JOIN candidate_decision d ON d.candidate_id=c.id
+                WHERE d.outcome IN ('reject','group')
+                  AND ((c.left_entity_id=ANY(:left) AND c.right_entity_id=ANY(:right))
+                    OR (c.left_entity_id=ANY(:right) AND c.right_entity_id=ANY(:left)))
+            ) AS incompatible,
+            EXISTS (
+                SELECT 1 FROM user_library_entry a JOIN user_library_entry b ON a.user_id=b.user_id
+                WHERE a.entity_id=ANY(:left) AND b.entity_id=ANY(:right)
+            ) AS library_conflict
     """,
-        {"left": candidate.left_entity_id, "right": candidate.right_entity_id},
+        {"left": list(left), "right": list(right)},
     )
+    if conflicts[0].incompatible:
+        await defer_proposal(
+            session, proposal_id, "The current identity groups cannot be combined."
+        )
+        return
     allowed = bind_allowed(
         proposal=proposal,
         candidate=candidate,
@@ -131,25 +179,27 @@ async def apply_policy(
         right_kind=kinds.get(candidate.right_entity_id, ""),
         left_types={row.work_type for row in types if row.entity_id in left},
         right_types={row.work_type for row in types if row.entity_id in right},
-        library_conflict=bool(conflicts),
+        library_conflict=conflicts[0].library_conflict,
     )
     distinct = allowed and await explicitly_distinct(session, left=left, right=right)
-    allowed = allowed and not distinct
-    reason = (
-        "Current catalogue relationships identify the entries as distinct works."
-        if distinct
-        else "Passed calibrated conservative auto-bind gate."
-        if allowed
-        else "Conservative policy abstained because one or more bind gates failed."
-    )
-    await finish_proposal(session, proposal_id, "accepted" if allowed else "abstained", reason)
+    if not allowed or distinct:
+        await defer_proposal(
+            session,
+            proposal_id,
+            "Current catalogue relationships identify the entries as distinct works."
+            if distinct
+            else "No automatic decision: the proposal did not meet the bind requirements.",
+        )
+        return
+    reason = "Passed calibrated conservative auto-bind gate."
     await resolution.decide(
         session,
         candidate_id=candidate.id,
-        outcome="bind" if allowed else "abstain",
+        outcome="bind",
         reason=reason,
         decided_by="ai_policy",
     )
+    await finish_proposal(session, proposal_id, "accepted", reason)
 
 
 async def locked_candidate(session: AsyncSession, candidate_id: UUID) -> Any:
@@ -267,7 +317,9 @@ async def save_proposal(
     return str(proposal_id)
 
 
-async def evaluate(candidate_id: str, *, shadow_only: bool = False) -> str | None:
+async def evaluate(
+    candidate_id: str, *, shadow_only: bool = False, allow_inference: bool = True
+) -> str | None:
     identifier = UUID(candidate_id)
     async with session_scope() as session:
         candidate = await locked_candidate(session, identifier)
@@ -314,6 +366,16 @@ async def evaluate(candidate_id: str, *, shadow_only: bool = False) -> str | Non
         if cached:
             current = cached[0]
             if current.proposal_id is not None:
+                if not shadow_only:
+                    policy = await policy_for(session, candidate.policy_version)
+                    await apply_policy(
+                        session,
+                        candidate,
+                        policy,
+                        MatchProposal.model_validate(current.output),
+                        current.proposal_id,
+                        evidence_types,
+                    )
                 return str(current.proposal_id)
             if current.status == "succeeded":
                 return await save_proposal(
@@ -324,6 +386,8 @@ async def evaluate(candidate_id: str, *, shadow_only: bool = False) -> str | Non
                     evidence_types,
                     shadow_only=shadow_only,
                 )
+            return None
+        if not allow_inference:
             return None
         run_id = await create_run(
             session,

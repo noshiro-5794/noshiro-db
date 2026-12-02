@@ -27,7 +27,7 @@ async def pending_counterparts(
         WITH RECURSIVE sources(slug, namespace) AS (
           SELECT * FROM unnest(CAST(:slugs AS text[]), CAST(:namespaces AS text[]))
         ), pending AS MATERIALIZED (
-          SELECT c.id, c.score, c.runner_up_margin,c.updated_at,
+          SELECT c.id,c.policy_version,c.score,c.runner_up_margin,c.updated_at,
                  CASE WHEN c.left_entity_id=ANY(:members) THEN c.right_entity_id
                       ELSE c.left_entity_id END AS outside
           FROM match_candidate c
@@ -82,14 +82,14 @@ async def pending_counterparts(
               WHERE ev.relation_id=rel.id AND record.status='active'
             ))
         ), best AS (
-          SELECT DISTINCT ON (r.root) c.id,c.score,c.runner_up_margin,c.updated_at
+          SELECT DISTINCT ON (r.root) c.id,c.policy_version,c.score,c.runner_up_margin,c.updated_at
           FROM pending c JOIN roots r ON r.member=c.outside JOIN eligible e ON e.root=r.root
           WHERE NOT EXISTS (
             SELECT 1 FROM groups g JOIN distinct_members d ON d.member=g.member WHERE g.root=r.root
           )
           ORDER BY r.root,c.score DESC,c.runner_up_margin DESC,c.id
         )
-        SELECT best.id, EXISTS (
+        SELECT best.id,best.policy_version,best.score,best.runner_up_margin, EXISTS (
           SELECT 1 FROM ai_proposal p JOIN ai_run r ON r.id=p.run_id
           WHERE p.match_candidate_id=best.id AND r.status='succeeded'
             AND p.status='pending' AND p.created_at>=best.updated_at

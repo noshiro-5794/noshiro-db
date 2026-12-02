@@ -408,6 +408,11 @@ lease and source evidence.
 The backfill uses the same check. It re-resolves both sides of pending comparisons
 and ignores candidates within a single identity, candidates with incompatible
 source coverage, explicit distinct-work relationships and weak title matches.
+When automatic matching passes its evaluation gate, each historical work can
+evaluate one qualifying counterpart per retry. The matcher can reuse a current
+saved proposal during provider downtime. It rechecks the current input,
+identity groups, and user library conflicts before binding the records.
+An uncertain model result keeps the comparison open for future evidence.
 The display phase rechecks the identity and evidence before publishing each
 locale. Full and incremental generation both require one settled identity with
 at least two eligible providers. Single-source works stay available to browse.
