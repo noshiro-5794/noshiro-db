@@ -988,3 +988,81 @@ async def test_release_window_uses_exact_dates_and_the_official_identity(
         {"policy": catalogue_reconciliation.RELEASE_WINDOW_POLICY},
     )
     assert evidence.value["release_window"] == dates
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "variant", ["linked", "incorrect_reference", "partial_date", "format", "competitor"]
+)
+async def test_linked_anime_release_accepts_a_title_attested_by_either_linked_provider(
+    bangumi_session, register_provider, variant
+):
+    session = bangumi_session
+    await register_provider("anilist", "AniList")
+    await register_provider("mal", "MyAnimeList")
+    mal = await import_anime(
+        session,
+        {
+            "id": 371,
+            "title": "The Observatory",
+            "alternative_titles": {"ja": "星降る観測所"},
+            "start_date": "2020-07-01",
+            "num_episodes": 12,
+            "media_type": "tv",
+        },
+    )
+    ani = await import_media(
+        session,
+        {
+            "id": 372,
+            "idMal": 370 if variant == "incorrect_reference" else 371,
+            "title": {"native": "星降る高原の観測所"},
+            "startDate": {
+                "year": 2020,
+                "month": 7,
+                "day": None if variant == "partial_date" else 1,
+            },
+            "format": "TV",
+            "episodes": 12,
+        },
+    )
+    if await resolve(session, mal) != await resolve(session, ani):
+        await merge(session, source_id=mal, target_id=ani, method="rule", reason="Same work")
+    item = {
+        "id": 373,
+        "type": 2,
+        "name": "星降る観測所\uff01",
+        "date": "2020-07-01",
+        "platform": "OVA" if variant == "format" else "TV",
+        "eps": 12,
+        "total_episodes": 14,
+    }
+    bgm = await import_subject(session, item)
+    if variant == "competitor":
+        await import_subject(session, {**item, "id": 374})
+
+    pairs = await catalogue_reconciliation.discover(session, saved_only=False)
+    if variant != "linked":
+        assert not pairs
+        return
+
+    (pair,) = pairs
+    assert {pair.left_id, pair.right_id} == {ani, bgm}
+    proof = {
+        "original_title_key": "星降る観測所",
+        "title_providers": ["bangumi", "mal"],
+        "premiere": "2020-07-01",
+        "episode_count": 12,
+        "format": "TV",
+        "mal_id": "371",
+    }
+    assert pair.linked_release == proof
+    assert await catalogue_reconciliation.apply_match(session, pair) == "bound"
+    (evidence,) = await fetch(
+        session,
+        "SELECT e.value FROM match_evidence e JOIN match_candidate c ON c.id=e.candidate_id "
+        "WHERE c.policy_version=:policy",
+        {"policy": catalogue_reconciliation.LINKED_RELEASE_POLICY},
+    )
+    assert evidence.value["linked_release"] == proof
+    assert evidence.value["corroborating_observation"] == str(pair.corroborating_observation)
