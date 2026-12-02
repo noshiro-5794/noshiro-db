@@ -1,17 +1,21 @@
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 
+from api.contexts.index.resolution import merge, resolve
 from api.contexts.matching import batch, service
 from api.contexts.matching.catalogue_candidates import pending_counterparts
+from api.contexts.synchronization import catalogue_changes
 from api.db import fetch
 from api.shared import inference
 from api.worker.anilist_import import import_media
 from api.worker.candidates import ProviderCandidateService
 from api.worker.mal_import import import_anime
 from api.worker.subject_import import import_subject
+from api.worker.tasks import catalogue_changes as catalogue_tasks
 from scripts import evaluate_matching_holdout as holdout
 from scripts.audit_matching_policy import SourceLabels
 
@@ -185,6 +189,105 @@ async def test_refreshed_evidence_replaces_shadow_proposal_and_reuses_identical_
     assert [row.status for row in rows] == ["abstained", "pending"]
     assert len({row.input_hash for row in rows}) == 2
     assert [row.input_tokens for row in rows] == [10, 10]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", ["bind", "abstain", "changed", "shadow"])
+async def test_backfill_resumes_with_current_cached_inference_after_policy_approval(
+    bangumi_session, register_provider, monkeypatch, variant
+):
+    session = bangumi_session
+    await register_provider("anilist", "AniList")
+    await register_provider("mal", "MyAnimeList")
+    await fetch(session, "UPDATE provider SET ai_usage_policy='allowed' RETURNING id", {})
+    title = "The Orchard Observatory"
+    source = await import_media(
+        session,
+        {
+            "id": 731,
+            "title": {"native": title},
+            "startDate": {"year": 2020, "month": 3, "day": 5},
+            "episodes": 10,
+        },
+    )
+    mal = await import_anime(session, {"id": 732, "title": title})
+    await merge(session, source_id=mal, target_id=source, method="rule", reason="Known identity")
+    subject = {"id": 733, "type": 2, "name": title, "date": "2020-03-05"}
+    outside = await import_subject(session, {**subject, "total_episodes": 10})
+    result = await ProviderCandidateService(session).generate_candidates(
+        source_entity_ids=(source,)
+    )
+    identifier = result["created_ids"][0]
+    (candidate,) = await fetch(
+        session, "SELECT * FROM match_candidate WHERE id=CAST(:id AS uuid)", {"id": identifier}
+    )
+    policy = await service.policy_for(session, candidate.policy_version)
+
+    @asynccontextmanager
+    async def scope():
+        async with session.begin_nested():
+            yield session
+
+    monkeypatch.setattr(service, "session_scope", scope)
+    monkeypatch.setattr(catalogue_tasks, "session_scope", scope)
+    monkeypatch.setattr(service, "provider_available", AsyncMock(return_value=True))
+    monkeypatch.setattr(catalogue_tasks, "provider_available", AsyncMock(return_value=False))
+    model = AsyncMock(
+        return_value=(
+            {
+                "decision": "abstain" if variant == "abstain" else "bind",
+                "confidence": "1",
+                "reason": "Fixture model decision",
+            },
+            {},
+        )
+    )
+    monkeypatch.setattr(service, "complete_json", model)
+    proposal_id = await service.evaluate(identifier, shadow_only=True)
+    assert proposal_id
+    if variant == "changed":
+        await import_subject(session, {**subject, "total_episodes": 20})
+    if variant != "shadow":
+        await fetch(
+            session,
+            """
+            UPDATE ai_policy SET shadow_mode=false,minimum_score=0.99,minimum_margin=0
+            WHERE id=:policy RETURNING id
+            """,
+            {"policy": policy.id},
+        )
+        await fetch(
+            session,
+            """
+            INSERT INTO ai_evaluation_run(id,use_case,policy_version,dataset_version,sample_count,
+                precision,recall,metrics,passed,created_at)
+            VALUES (gen_random_uuid(),:use_case,:version,'fixture',100,1,1,'{}',true,now())
+            RETURNING id
+            """,
+            {"use_case": service.USE_CASE, "version": candidate.policy_version},
+        )
+    assert await catalogue_changes.defer_metadata_backfill(session, source, uuid4())
+    change = await catalogue_changes.claim(session, phase="match", trigger="metadata_backfill")
+    assert change is not None
+    await catalogue_tasks.process(change)
+    (state,) = await fetch(
+        session,
+        """
+        SELECT c.status AS candidate_status,p.status AS proposal_status,q.phase
+        FROM match_candidate c JOIN ai_proposal p ON p.match_candidate_id=c.id
+        JOIN catalogue_change q ON q.id=:change
+        WHERE c.id=CAST(:candidate AS uuid) AND p.id=CAST(:proposal AS uuid)
+        """,
+        {"candidate": identifier, "proposal": proposal_id, "change": change.id},
+    )
+    if variant == "bind":
+        assert tuple(state) == ("accepted", "accepted", "display")
+        assert await resolve(session, source) == await resolve(session, outside)
+    else:
+        assert tuple(state) == ("pending", "pending", "match")
+        assert not await fetch(session, "SELECT id FROM candidate_decision", {})
+        assert await resolve(session, source) != await resolve(session, outside)
+    model.assert_awaited_once()
 
 
 @pytest.mark.asyncio

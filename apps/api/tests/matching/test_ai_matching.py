@@ -274,6 +274,7 @@ async def test_repeated_delivery_reuses_successful_proposal_without_model_call(m
     candidate_id = UUID(int=1)
     proposal_id = UUID(int=2)
     model = AsyncMock()
+    apply = AsyncMock()
     monkeypatch.setattr(service, "session_scope", scope)
     monkeypatch.setattr(service, "current_work_attributes", empty_attributes)
     monkeypatch.setattr(
@@ -290,16 +291,25 @@ async def test_repeated_delivery_reuses_successful_proposal_without_model_call(m
                         score=Decimal("0.9"),
                         runner_up_margin=Decimal("0.1"),
                         hard_conflicts=[],
+                        policy_version="title-similarity-v2",
                     )
                 ],
                 [SimpleNamespace(permitted=True)],
                 [],
-                [SimpleNamespace(proposal_id=proposal_id)],
+                [
+                    SimpleNamespace(
+                        proposal_id=proposal_id,
+                        output={"decision": "bind", "confidence": 1, "reason": "Same work"},
+                    )
+                ],
             ]
         ),
     )
     monkeypatch.setattr(service, "complete_json", model)
+    monkeypatch.setattr(service, "policy_for", AsyncMock(return_value=object()))
+    monkeypatch.setattr(service, "apply_policy", apply)
     assert await service.evaluate(str(candidate_id)) == str(proposal_id)
+    apply.assert_awaited_once()
     model.assert_not_awaited()
 
 
