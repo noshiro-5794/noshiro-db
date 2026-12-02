@@ -371,6 +371,11 @@ the existing identity.
 When AniList currently identifies the matching MyAnimeList entry, Bangumi can
 share its full original title with either linked record. All three source
 releases must attest the same exact premiere, media format and episode count.
+The same check accepts a title attested by all three records when at least one
+lists it as original and the others list it as original or official. Film
+titles may differ by an explicit release label such as `劇場版`, `剧场版` or
+`Movie` when all three records identify the release as a film. Installment
+markers remain part of the title.
 Competing records for the title and premiere keep the match open. The identity
 decision retains the explicit MyAnimeList ID and all three observations.
 

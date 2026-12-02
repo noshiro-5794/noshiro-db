@@ -992,7 +992,19 @@ async def test_release_window_uses_exact_dates_and_the_official_identity(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "variant", ["linked", "incorrect_reference", "partial_date", "format", "competitor"]
+    "variant",
+    [
+        "linked",
+        "incorrect_reference",
+        "partial_date",
+        "format",
+        "competitor",
+        "movie_label",
+        "movie_part",
+        "tv_movie_label",
+        "official_variant",
+        "one_official_variant",
+    ],
 )
 async def test_linked_anime_release_accepts_a_title_attested_by_either_linked_provider(
     bangumi_session, register_provider, variant
@@ -1000,15 +1012,26 @@ async def test_linked_anime_release_accepts_a_title_attested_by_either_linked_pr
     session = bangumi_session
     await register_provider("anilist", "AniList")
     await register_provider("mal", "MyAnimeList")
+    film = variant in {"movie_label", "movie_part"}
+    label = film or variant == "tv_movie_label"
+    official = variant in {"official_variant", "one_official_variant"}
+    original = "星降る観測所 前編" if label else "星降る観測所"
+    episode_count = 1 if film else 12
+    b_title = "劇場版 " + original if label else original + "\uff01"
+    if variant == "movie_part":
+        b_title = b_title.replace("前編", "後編")
     mal = await import_anime(
         session,
         {
             "id": 371,
             "title": "The Observatory",
-            "alternative_titles": {"ja": "星降る観測所"},
+            "alternative_titles": {
+                "ja": "星空を望む観測所" if official else original,
+                "en": original if official else "",
+            },
             "start_date": "2020-07-01",
-            "num_episodes": 12,
-            "media_type": "tv",
+            "num_episodes": episode_count,
+            "media_type": "movie" if film else "tv",
         },
     )
     ani = await import_media(
@@ -1016,14 +1039,17 @@ async def test_linked_anime_release_accepts_a_title_attested_by_either_linked_pr
         {
             "id": 372,
             "idMal": 370 if variant == "incorrect_reference" else 371,
-            "title": {"native": "星降る高原の観測所"},
+            "title": {
+                "native": "星降る高原の観測所",
+                "english": original if variant == "official_variant" else "",
+            },
             "startDate": {
                 "year": 2020,
                 "month": 7,
                 "day": None if variant == "partial_date" else 1,
             },
-            "format": "TV",
-            "episodes": 12,
+            "format": "MOVIE" if film else "TV",
+            "episodes": episode_count,
         },
     )
     if await resolve(session, mal) != await resolve(session, ani):
@@ -1031,31 +1057,37 @@ async def test_linked_anime_release_accepts_a_title_attested_by_either_linked_pr
     item = {
         "id": 373,
         "type": 2,
-        "name": "星降る観測所\uff01",
+        "name": b_title,
         "date": "2020-07-01",
-        "platform": "OVA" if variant == "format" else "TV",
-        "eps": 12,
-        "total_episodes": 14,
+        "platform": "OVA" if variant == "format" else "MOVIE" if film else "TV",
+        "eps": episode_count,
+        "total_episodes": episode_count + 2,
     }
     bgm = await import_subject(session, item)
     if variant == "competitor":
         await import_subject(session, {**item, "id": 374})
+    if variant == "official_variant":
+        await import_subject(session, {**item, "id": 374, "name": "別の作品", "name_cn": original})
 
     pairs = await catalogue_reconciliation.discover(session, saved_only=False)
-    if variant != "linked":
+    if variant not in {"linked", "movie_label", "official_variant"}:
         assert not pairs
         return
 
     (pair,) = pairs
     assert {pair.left_id, pair.right_id} == {ani, bgm}
     proof = {
-        "original_title_key": "星降る観測所",
-        "title_providers": ["bangumi", "mal"],
+        "title_key": original.replace(" ", ""),
+        "title_providers": ["bangumi", "anilist", "mal"]
+        if variant == "official_variant"
+        else ["bangumi", "mal"],
         "premiere": "2020-07-01",
-        "episode_count": 12,
-        "format": "TV",
+        "episode_count": episode_count,
+        "format": "MOVIE" if film else "TV",
         "mal_id": "371",
     }
+    if variant != "linked":
+        proof["title_form"] = variant
     assert pair.linked_release == proof
     assert await catalogue_reconciliation.apply_match(session, pair) == "bound"
     (evidence,) = await fetch(
