@@ -24,7 +24,7 @@ ATTESTED_TITLE_POLICY = "attested-title-signature-v1"
 REGULAR_EPISODE_POLICY = "regular-episode-signature-v1"
 RELEASE_WINDOW_POLICY = "release-window-signature-v1"
 VISUAL_NOVEL_RELEASE_POLICY = "visual-novel-release-signature-v1"
-LINKED_RELEASE_POLICY = "linked-anime-release-signature-v1"
+LINKED_RELEASE_POLICY = "linked-anime-release-signature-v2"
 REASON = (
     "Unique original title and exact date match across sources. "
     "Anime entries also have equal episode counts."
@@ -63,8 +63,8 @@ VISUAL_NOVEL_RELEASE_REASON = (
 )
 LINKED_RELEASE_REASON = (
     "AniList links directly to the MyAnimeList release. The three current records agree on "
-    "the exact premiere, format and episode count, and Bangumi shares a unique full original "
-    "title with one of the linked records."
+    "the exact premiere, format and episode count. The noncompeting title is either a shared "
+    "original title, a film title with a release label, or a title attested by all three sources."
 )
 
 _LATIN_TITLE_CHARS = digits + ascii_letters
