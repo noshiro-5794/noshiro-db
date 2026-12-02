@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.config import settings
 from api.contexts.index import resolution
-from api.contexts.matching.distinct_works import explicitly_distinct
+from api.contexts.matching.distinct_works import anime_coverage_conflict, explicitly_distinct
 from api.contexts.matching.domain import MatchProposal, bind_allowed
 from api.contexts.matching.evaluation import PROTOCOL, policy_fingerprint
 from api.contexts.matching.prompt import PROMPT_VERSION, SYSTEM_PROMPT
@@ -197,6 +197,11 @@ async def apply_policy(
             "Current catalogue relationships identify the entries as distinct works."
             if distinct
             else "No automatic decision: the proposal did not meet the bind requirements.",
+        )
+        return
+    if await anime_coverage_conflict(session, left=endpoints[0], right=endpoints[1]):
+        await defer_proposal(
+            session, proposal_id, "The sources describe different episode coverage."
         )
         return
     reason = "Passed calibrated conservative auto-bind gate."

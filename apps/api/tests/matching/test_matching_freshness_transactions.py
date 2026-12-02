@@ -195,7 +195,7 @@ async def test_refreshed_evidence_replaces_shadow_proposal_and_reuses_identical_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("variant", ["bind", "abstain", "changed", "shadow"])
+@pytest.mark.parametrize("variant", ["bind", "abstain", "changed", "shadow", "coverage_conflict"])
 async def test_backfill_resumes_with_current_cached_inference_after_policy_approval(
     bangumi_session, register_provider, monkeypatch, variant
 ):
@@ -216,7 +216,9 @@ async def test_backfill_resumes_with_current_cached_inference_after_policy_appro
     mal = await import_anime(session, {"id": 732, "title": title})
     await merge(session, source_id=mal, target_id=source, method="rule", reason="Known identity")
     subject = {"id": 733, "type": 2, "name": title, "date": "2020-03-05"}
-    outside = await import_subject(session, {**subject, "total_episodes": 10})
+    outside = await import_subject(
+        session, {**subject, "total_episodes": 20 if variant == "coverage_conflict" else 10}
+    )
     result = await ProviderCandidateService(session).generate_candidates(
         source_entity_ids=(source,)
     )

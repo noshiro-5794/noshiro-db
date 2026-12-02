@@ -130,6 +130,12 @@ EVALUATION_CANDIDATES = f"""
 SELECT c.*,lhs.work_type AS left_type,rhs.work_type AS right_type FROM match_candidate c
 JOIN work lhs ON lhs.entity_id=c.left_entity_id JOIN work rhs ON rhs.entity_id=c.right_entity_id
 WHERE c.score>=:score AND c.runner_up_margin>=:margin AND {EVALUATION_EVIDENCE}
+AND NOT EXISTS (
+    SELECT 1 FROM anime_profile a,anime_profile b
+    WHERE a.work_id=c.left_entity_id AND b.work_id=c.right_entity_id
+      AND ((a.episode_count>0 AND b.episode_count>0 AND a.episode_count<>b.episode_count)
+        OR abs(extract(year FROM a.premiered_on)-extract(year FROM b.premiered_on))>1)
+)
 ORDER BY c.score DESC,c.runner_up_margin DESC,c.id
 """
 

@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 
 from api.config import settings
-from api.contexts.matching.distinct_works import DISTINCT_RELATIONS
+from api.contexts.matching.distinct_works import DISTINCT_RELATIONS, anime_coverage_conflict
 from api.contexts.matching.domain import MatchProposal
 from api.contexts.matching.evaluation import PROTOCOL, WORK_FAMILIES, WorkFamily, policy_fingerprint
 from api.contexts.matching.evaluation import work_family as candidate_family
@@ -118,6 +118,10 @@ async def assess(
             )
             if eligible != (case.cohort == "candidate_threshold"):
                 return "cohort_changed", None
+        if case.cohort == "candidate_threshold" and await anime_coverage_conflict(
+            session, left=candidate.left_entity_id, right=candidate.right_entity_id
+        ):
+            return "coverage_conflict", None
         parameters = {
             "use_case": USE_CASE,
             "model": manifest.model,
