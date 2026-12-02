@@ -322,6 +322,13 @@ that evidence settles a match, the catalogue releases waiting work for another
 identity check and metadata publication. Refreshed works that left a quarter
 get priority within the matching and publication queues.
 
+For a visual novel, the daily reconciliation can match Bangumi and VNDB when
+their current original titles differ only in formatting. Both sources must
+agree on a complete release date and a credited developer, and each must have
+a unique record for that title and date. Edition markers remain part of the
+title. The decision retains both observations, the shared date, and the
+developer credit.
+
 Daily quarter refreshes freeze the board's record IDs into one campaign per
 provider. Each item commits its observations and progress together, and a
 provider's rate limit pauses only its own campaign. The next scheduled check
