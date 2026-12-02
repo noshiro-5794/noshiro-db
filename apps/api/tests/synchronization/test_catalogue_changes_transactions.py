@@ -223,6 +223,82 @@ async def test_current_source_signature_wakes_waiting_visual_novel(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("difference", [None, "developer", "date", "duplicate", "edition"])
+async def test_visual_novel_release_signature_requires_current_corroboration(
+    bangumi_session, register_provider, difference
+):
+    session = bangumi_session
+    await register_provider("vndb", "VNDB")
+    name = f"星空の旅 {uuid4().hex}"
+    released = "2024-04-12"
+    bangumi = await import_subject(
+        session,
+        {
+            "id": 72841,
+            "type": 4,
+            "name": f"{name}\uff1a序章",
+            "date": released,
+            "infobox": [{"key": "开发", "value": [{"v": "Hoshi Studio"}]}],
+        },
+    )
+    if difference == "duplicate":
+        await import_subject(
+            session, {"id": 72842, "type": 4, "name": f"{name}、序章", "date": released}
+        )
+    vndb = await project_work(
+        session,
+        "v72841",
+        {
+            "id": "v72841",
+            "title": "Journey through the stars",
+            "olang": "ja",
+            "released": "2024-04-13" if difference == "date" else released,
+            "titles": [
+                {
+                    "title": f"{name} 序章" + ("+" if difference == "edition" else ""),
+                    "lang": "ja",
+                    "official": True,
+                }
+            ],
+            "developers": [
+                {
+                    "id": "p72841",
+                    "name": "Other Studio" if difference == "developer" else "HOSHI Studio",
+                }
+            ],
+        },
+    )
+    pairs = await catalogue_reconciliation.discover(session, saved_only=False)
+    matching = [row for row in pairs if vndb.entity_id in (row.left_id, row.right_id)]
+    if difference is not None:
+        assert not matching
+        return
+
+    assert len(matching) == 1
+    pair = matching[0]
+    assert {pair.left_id, pair.right_id} == {bangumi, vndb.entity_id}
+    assert pair.visual_novel_release["developer"] == "hoshi studio"
+    assert pair.visual_novel_release["release_date"] == released
+    assert await catalogue_reconciliation.apply_match(session, pair) == "bound"
+    evidence = await fetch(
+        session,
+        """
+        SELECT evidence.value->'visual_novel_release' AS release
+        FROM match_evidence evidence
+        JOIN match_candidate candidate ON candidate.id=evidence.candidate_id
+        WHERE candidate.left_entity_id=:left AND candidate.right_entity_id=:right
+          AND candidate.policy_version=:policy
+        """,
+        {
+            "left": pair.left_id,
+            "right": pair.right_id,
+            "policy": catalogue_reconciliation.VISUAL_NOVEL_RELEASE_POLICY,
+        },
+    )
+    assert evidence[0].release == pair.visual_novel_release
+
+
+@pytest.mark.asyncio
 async def test_backfill_includes_game_roots_with_a_current_vndb_record(
     bangumi_session, register_provider
 ):
