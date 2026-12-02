@@ -368,6 +368,11 @@ when all three current observations agree on the normalized original title,
 exact premiere date and episode count. The evidence keeps all three
 observations, and writes recheck that the additional record still belongs to
 the existing identity.
+When AniList currently identifies the matching MyAnimeList entry, Bangumi can
+share its full original title with either linked record. All three source
+releases must attest the same exact premiere, media format and episode count.
+Competing records for the title and premiere keep the match open. The identity
+decision retains the explicit MyAnimeList ID and all three observations.
 
 Candidate discovery compares the titles in each provider's current record and
 tracks search coverage per provider pair. Alternative titles on one record

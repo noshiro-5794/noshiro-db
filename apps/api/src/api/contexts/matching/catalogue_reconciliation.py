@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.contexts.index import resolution
 from api.contexts.matching.distinct_works import explicitly_distinct
+from api.contexts.matching.linked_releases import SOURCES as LINKED_RELEASE_SOURCES
 from api.contexts.matching.regular_episodes import SOURCES as REGULAR_EPISODE_SOURCES
 from api.contexts.matching.regular_episodes import coverage_parameters
 from api.contexts.matching.release_windows import SOURCES as RELEASE_WINDOW_SOURCES
@@ -23,6 +24,7 @@ ATTESTED_TITLE_POLICY = "attested-title-signature-v1"
 REGULAR_EPISODE_POLICY = "regular-episode-signature-v1"
 RELEASE_WINDOW_POLICY = "release-window-signature-v1"
 VISUAL_NOVEL_RELEASE_POLICY = "visual-novel-release-signature-v1"
+LINKED_RELEASE_POLICY = "linked-anime-release-signature-v1"
 REASON = (
     "Unique original title and exact date match across sources. "
     "Anime entries also have equal episode counts."
@@ -58,6 +60,11 @@ RELEASE_WINDOW_REASON = (
 VISUAL_NOVEL_RELEASE_REASON = (
     "Current Bangumi and VNDB records agree on the full normalized original title, exact "
     "release date and credited developer. Each source has a unique release for that title and date."
+)
+LINKED_RELEASE_REASON = (
+    "AniList links directly to the MyAnimeList release. The three current records agree on "
+    "the exact premiere, format and episode count, and Bangumi shares a unique full original "
+    "title with one of the linked records."
 )
 
 _LATIN_TITLE_CHARS = digits + ascii_letters
@@ -326,13 +333,14 @@ unique_signatures AS MATERIALIZED (
            false AS overnight_broadcast,NULL::text AS attested_title,
            NULL::uuid AS episode_observation,NULL::integer AS regular_count,
            NULL::integer AS date_offset,NULL::jsonb AS release_window,
-           NULL::jsonb AS visual_novel_release
+           NULL::jsonb AS visual_novel_release,NULL::jsonb AS linked_release
     FROM unique_signatures a JOIN unique_signatures b USING(work_type,title,date,episodes,site)
     WHERE a.provider<>b.provider AND a.entity_id<b.entity_id AND a.root<>b.root
       AND NOT (a.needs_episode_corroboration OR b.needs_episode_corroboration)
     UNION
     SELECT a.entity_id,b.entity_id,a.root,b.root,a.observation_id,b.observation_id,
-           a.provider,b.provider,NULL,m.entity_id,m.observation_id,false,NULL,NULL,NULL,NULL,NULL,NULL
+           a.provider,b.provider,NULL,m.entity_id,m.observation_id,false,NULL,NULL,NULL,NULL,NULL,
+           NULL,NULL
     FROM corroborated c JOIN signatures a USING(folded_title,date,episodes)
     JOIN signatures b USING(folded_title,date,episodes)
     JOIN signatures m USING(folded_title,date,episodes)
@@ -341,26 +349,32 @@ unique_signatures AS MATERIALIZED (
       AND b.root=m.root AND a.root<>b.root
     UNION
     SELECT bangumi_id,anilist_id,bangumi_root,anilist_root,bangumi_observation,anilist_observation,
-           'bangumi','anilist',NULL,mal_id,mal_observation,true,NULL,NULL,NULL,-1,NULL,NULL
+           'bangumi','anilist',NULL,mal_id,mal_observation,true,NULL,NULL,NULL,-1,NULL,NULL,NULL
     FROM overnight_broadcasts
     UNION
     SELECT bangumi_id,anilist_id,bangumi_root,anilist_root,bangumi_observation,anilist_observation,
-           'bangumi','anilist',NULL,mal_id,mal_observation,false,attested_title,NULL,NULL,NULL,NULL,NULL
+           'bangumi','anilist',NULL,mal_id,mal_observation,false,attested_title,NULL,NULL,NULL,
+           NULL,NULL,NULL
     FROM catalogue_attested_matches
     UNION
     SELECT bangumi_id,anilist_id,bangumi_root,anilist_root,bangumi_observation,anilist_observation,
            'bangumi','anilist',NULL,mal_id,mal_observation,false,attested_title,
-           episode_observation,regular_count,date_offset,NULL,NULL
+           episode_observation,regular_count,date_offset,NULL,NULL,NULL
     FROM regular_episode_matches
     UNION
     SELECT bangumi_id,anilist_id,bangumi_root,anilist_root,bangumi_observation,anilist_observation,
            'bangumi','anilist',NULL,mal_id,mal_observation,false,attested_title,
-           NULL,NULL,NULL,release_window,NULL
+           NULL,NULL,NULL,release_window,NULL,NULL
     FROM release_window_matches
     UNION
     SELECT bangumi_id,vndb_id,bangumi_root,vndb_root,bangumi_observation,vndb_observation,
-           'bangumi','vndb',NULL,NULL,NULL,false,NULL,NULL,NULL,NULL,NULL,visual_novel_release
+           'bangumi','vndb',NULL,NULL,NULL,false,NULL,NULL,NULL,NULL,NULL,visual_novel_release,NULL
     FROM visual_novel_release_matches
+    UNION
+    SELECT bangumi_id,anilist_id,bangumi_root,anilist_root,bangumi_observation,anilist_observation,
+           'bangumi','anilist',NULL,mal_id,mal_observation,false,NULL,NULL,NULL,NULL,NULL,NULL,
+           linked_release
+    FROM linked_release_matches
 ), candidate_roots(root) AS MATERIALIZED (
     SELECT a_root FROM source_pairs
     UNION
@@ -398,14 +412,14 @@ SELECT DISTINCT ON (least(a_root,b_root),greatest(a_root,b_root))
     CASE WHEN a_id<b_id THEN b_observation ELSE a_observation END AS right_observation,
     (a_root IN (SELECT root FROM saved) OR b_root IN (SELECT root FROM saved)) AS saved,
     official_site,corroborating_entity,corroborating_observation,overnight_broadcast,attested_title,
-    episode_observation,regular_count,date_offset,release_window,visual_novel_release,
+    episode_observation,regular_count,date_offset,release_window,visual_novel_release,linked_release,
     b_id AS corroborating_partner
 FROM pairs
 WHERE (NOT :saved_only OR a_root IN (SELECT root FROM saved) OR b_root IN (SELECT root FROM saved))
   AND NOT EXISTS (SELECT 1 FROM ambiguous WHERE source_root=a_root AND target_provider=b_provider)
   AND NOT EXISTS (SELECT 1 FROM ambiguous WHERE source_root=b_root AND target_provider=a_provider)
 ORDER BY least(a_root,b_root),greatest(a_root,b_root),
-         visual_novel_release NULLS FIRST,
+         linked_release NULLS FIRST,visual_novel_release NULLS FIRST,
          release_window NULLS FIRST,episode_observation NULLS FIRST,
          attested_title NULLS FIRST,overnight_broadcast,
          (corroborating_observation IS NOT NULL) DESC,official_site NULLS LAST,
@@ -476,6 +490,7 @@ async def discover(session: AsyncSession, *, saved_only: bool) -> list[Any]:
         f"regular_episode_matches AS MATERIALIZED ({REGULAR_EPISODE_SOURCES}), "
         f"release_window_matches AS MATERIALIZED ({RELEASE_WINDOW_SOURCES}), "
         f"visual_novel_release_matches AS MATERIALIZED ({VISUAL_NOVEL_RELEASE_SOURCES}), "
+        f"linked_release_matches AS MATERIALIZED ({LINKED_RELEASE_SOURCES}), "
         f"{_PAIRS}",
         {"saved_only": saved_only, "coverage": await coverage_parameters(session)},
     )
@@ -517,6 +532,8 @@ async def apply_match(session: AsyncSession, row: Any) -> str:
             policy, reason = REGULAR_EPISODE_POLICY, REGULAR_EPISODE_REASON
         if row.release_window:
             policy, reason = RELEASE_WINDOW_POLICY, RELEASE_WINDOW_REASON
+        if row.linked_release:
+            policy, reason = LINKED_RELEASE_POLICY, LINKED_RELEASE_REASON
     checks = await fetch(
         session,
         """
@@ -585,6 +602,7 @@ async def apply_match(session: AsyncSession, row: Any) -> str:
                         'regular_episode_count',CAST(:regular_count AS integer),
                         'release_window',CAST(:release_window AS jsonb),
                         'visual_novel_release',CAST(:visual_novel_release AS jsonb),
+                        'linked_release',CAST(:linked_release AS jsonb),
                         'bangumi_date_offset_days',CAST(:date_offset AS integer))),1,now(),now())
                 RETURNING id
                 """,
@@ -602,6 +620,9 @@ async def apply_match(session: AsyncSession, row: Any) -> str:
                     else None,
                     "visual_novel_release": json.dumps(row.visual_novel_release)
                     if row.visual_novel_release
+                    else None,
+                    "linked_release": json.dumps(row.linked_release)
+                    if row.linked_release
                     else None,
                     "date_offset": row.date_offset,
                 },
