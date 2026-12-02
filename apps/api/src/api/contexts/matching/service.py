@@ -12,6 +12,7 @@ from api.config import settings
 from api.contexts.index import resolution
 from api.contexts.matching.distinct_works import explicitly_distinct
 from api.contexts.matching.domain import MatchProposal, bind_allowed
+from api.contexts.matching.evaluation import PROTOCOL, policy_fingerprint
 from api.contexts.matching.prompt import PROMPT_VERSION, SYSTEM_PROMPT
 from api.db import fetch
 from api.shared.ai import AIError, AIResponseFormatError, complete_json
@@ -62,9 +63,16 @@ async def automatic_policy_ready(session: AsyncSession, policy: Any, version: st
         """
         SELECT sample_count, precision, passed FROM ai_evaluation_run
         WHERE use_case = :use_case AND policy_version = :version
+          AND metrics->>'protocol'=:protocol AND metrics->>'scope'='catalogue'
+          AND metrics->>'policy_fingerprint'=:fingerprint
         ORDER BY created_at DESC, id DESC LIMIT 1
         """,
-        {"use_case": USE_CASE, "version": version},
+        {
+            "use_case": USE_CASE,
+            "version": version,
+            "protocol": PROTOCOL,
+            "fingerprint": policy_fingerprint(policy),
+        },
     )
     return bool(
         rows

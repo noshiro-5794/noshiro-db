@@ -1,3 +1,5 @@
+import json
+from collections import Counter
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -8,6 +10,7 @@ import pytest
 from api.contexts.index.resolution import merge, resolve
 from api.contexts.matching import batch, service
 from api.contexts.matching.catalogue_candidates import pending_counterparts
+from api.contexts.matching.evaluation import PROTOCOL, policy_fingerprint
 from api.contexts.synchronization import catalogue_changes
 from api.db import fetch
 from api.shared import inference
@@ -248,11 +251,11 @@ async def test_backfill_resumes_with_current_cached_inference_after_policy_appro
     if variant == "changed":
         await import_subject(session, {**subject, "total_episodes": 20})
     if variant != "shadow":
-        await fetch(
+        (policy,) = await fetch(
             session,
             """
             UPDATE ai_policy SET shadow_mode=false,minimum_score=0.99,minimum_margin=0
-            WHERE id=:policy RETURNING id
+            WHERE id=:policy RETURNING *
             """,
             {"policy": policy.id},
         )
@@ -261,10 +264,21 @@ async def test_backfill_resumes_with_current_cached_inference_after_policy_appro
             """
             INSERT INTO ai_evaluation_run(id,use_case,policy_version,dataset_version,sample_count,
                 precision,recall,metrics,passed,created_at)
-            VALUES (gen_random_uuid(),:use_case,:version,'fixture',100,1,1,'{}',true,now())
+            VALUES (gen_random_uuid(),:use_case,:version,'fixture',100,1,1,
+                    CAST(:metrics AS jsonb),true,now())
             RETURNING id
             """,
-            {"use_case": service.USE_CASE, "version": candidate.policy_version},
+            {
+                "use_case": service.USE_CASE,
+                "version": candidate.policy_version,
+                "metrics": json.dumps(
+                    {
+                        "protocol": PROTOCOL,
+                        "scope": "catalogue",
+                        "policy_fingerprint": policy_fingerprint(policy),
+                    }
+                ),
+            },
         )
     assert await catalogue_changes.defer_metadata_backfill(session, source, uuid4())
     change = await catalogue_changes.claim(session, phase="match", trigger="metadata_backfill")
@@ -288,6 +302,69 @@ async def test_backfill_resumes_with_current_cached_inference_after_policy_appro
         assert not await fetch(session, "SELECT id FROM candidate_decision", {})
         assert await resolve(session, source) != await resolve(session, outside)
     model.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_recorded_holdout_only_qualifies_the_current_policy(integration_session, monkeypatch):
+    session = integration_session
+    policy = await service.policy_for(session, "title-similarity-v2")
+    (policy,) = await fetch(
+        session,
+        "UPDATE ai_policy SET shadow_mode=false WHERE id=:id RETURNING *",
+        {"id": policy.id},
+    )
+    manifest = holdout.Manifest(
+        format="catalogue-holdout-v2",
+        fingerprint="a" * 64,
+        candidate_policy=policy.policy_version,
+        model=service.settings.ai_model,
+        prompt_version=holdout.PROMPT_VERSION,
+        minimum_score=policy.minimum_score,
+        minimum_margin=policy.minimum_margin,
+        minimum_evidence_types=policy.minimum_evidence_types,
+        required_precision=policy.required_evaluation_precision,
+        cases=[
+            holdout.Case(
+                candidate_id=uuid4(),
+                input_hash="b" * 64,
+                cohort="candidate_threshold",
+                expected=expected,
+                work_family=family,
+            )
+            for expected in ("same", "distinct")
+            for family in ("anime", "visual-novel")
+        ],
+    )
+    stats = Counter({"bind_same": 1, "withhold_distinct": 1})
+    result = {
+        "status": {"reused": len(manifest.cases)},
+        "cohorts": {"candidate_threshold": {"numeric_gate": holdout.summary(stats)}},
+        "family_numeric_gates": {"anime": stats, "visual-novel": stats},
+    }
+
+    @asynccontextmanager
+    async def scope():
+        async with session.begin_nested():
+            yield session
+
+    monkeypatch.setattr(holdout, "session_scope", scope)
+    assert holdout.qualification(
+        manifest, {**result, "family_numeric_gates": {"anime": stats}}, policy
+    ) == ["visual-novel:insufficient_qualified_cases"]
+    assert not await service.automatic_policy_ready(session, policy, policy.policy_version)
+    assert await holdout.record(manifest, result) == {
+        "recorded": True,
+        "passed": True,
+        "reasons": [],
+    }
+    assert not (await holdout.record(manifest, result))["recorded"]
+    assert await service.automatic_policy_ready(session, policy, policy.policy_version)
+    (changed,) = await fetch(
+        session,
+        "UPDATE ai_policy SET minimum_margin=0.1 WHERE id=:id RETURNING *",
+        {"id": policy.id},
+    )
+    assert not await service.automatic_policy_ready(session, changed, changed.policy_version)
 
 
 @pytest.mark.asyncio
