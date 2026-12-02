@@ -17,11 +17,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.db import fetch
 
-from .provenance import DESCRIPTION_CHARS, current_rows
+from .provenance import DESCRIPTION_CHARS, SYNOPSIS_SOURCE, current_rows
 from .summary import entity_summary
 from .work_fields import DETAILED_WORK_TYPES, candidates
 
-BUNDLE_VERSION = "v4"
+BUNDLE_VERSION = "v7"
 
 MAX_NAMES = 20
 MAX_DESCRIPTIONS = 3
@@ -64,8 +64,14 @@ async def _media(
 
 
 async def _names(
-    session: AsyncSession, cluster: list[str], *, for_ai: bool
+    session: AsyncSession, cluster: list[str], *, for_ai: bool, language: str, version: str
 ) -> list[dict[str, Any]]:
+    priority = (
+        " (name.is_original OR name.is_official) DESC,"
+        " (lower(name.language) = lower(:language)) DESC, name.is_original DESC,"
+        if version in {"v6", BUNDLE_VERSION}
+        else ""
+    )
     rows = await fetch(
         session,
         current_rows(
@@ -77,8 +83,23 @@ async def _names(
         )
         + AI_SOURCE
         + " AND (NOT :for_ai OR NOT name.is_machine_generated)"
-        + " ORDER BY name.kind, name.language, name.text, name.id",
-        {"ids": cluster, "for_ai": for_ai},
+        + """
+        AND (NOT :primary OR (
+          (name.provider_record_id IS NULL AND name.observation_id IS NULL)
+          OR (record.status='active' AND provider.is_enabled
+              AND name.provider_record_id=observation.provider_record_id)
+        ))
+        """
+        + " ORDER BY"
+        + priority
+        + " name.kind, name.language, name.text, name.id LIMIT :limit",
+        {
+            "ids": cluster,
+            "for_ai": for_ai,
+            "language": language,
+            "limit": MAX_NAMES,
+            "primary": version == BUNDLE_VERSION,
+        },
     )
     return [
         {
@@ -90,7 +111,7 @@ async def _names(
             "is_official": row.is_official,
             "is_original": row.is_original,
         }
-        for row in rows[:MAX_NAMES]
+        for row in rows
     ]
 
 
@@ -109,6 +130,7 @@ async def _descriptions(
         )
         + AI_SOURCE
         + " AND (NOT :for_ai OR NOT description.is_machine_generated)"
+        + f" AND {SYNOPSIS_SOURCE}"
         + " ORDER BY (description.language = :language) DESC,"
         " description.language, description.id",
         {"ids": cluster, "language": language, "for_ai": for_ai},
@@ -150,19 +172,28 @@ async def build_bundle(
             "audience": summary["audience"],
             "work_type": summary["work_type"],
         },
-        "names": await _names(session, cluster_ids, for_ai=for_ai),
+        "names": await _names(
+            session, cluster_ids, for_ai=for_ai, language=language, version=version
+        ),
         "descriptions": await _descriptions(session, cluster_ids, language, for_ai=for_ai),
         "media": await _media(session, cluster_ids, for_ai=for_ai),
         "ai_evidence": for_ai,
     }
-    if version == BUNDLE_VERSION and summary["work_type"] in DETAILED_WORK_TYPES:
+    if (
+        version in {"v4", "v5", "v6", BUNDLE_VERSION}
+        and summary["work_type"] in DETAILED_WORK_TYPES
+    ):
         options = await candidates(session, cluster_ids, for_ai=for_ai)
         bundle["fields"] = [
             {key: item[key] for key in ("id", "key", "label", "values", "provider")}
             for item in options
         ]
-    canonical = json.dumps(bundle, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return {
         "bundle": bundle,
-        "input_hash": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        "input_hash": bundle_fingerprint(bundle),
     }
+
+
+def bundle_fingerprint(bundle: dict[str, Any]) -> str:
+    canonical = json.dumps(bundle, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()

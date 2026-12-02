@@ -2,7 +2,10 @@
 
 import json
 import logging
+from asyncio import to_thread
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from math import ceil, isfinite
 from time import monotonic
 from typing import Any
 from uuid import UUID
@@ -14,8 +17,10 @@ from api.contexts.synchronization import campaign_ai, campaigns, discovery_step,
 from api.contexts.synchronization.discovery_step import positive_int
 from api.contexts.synchronization.domain import PHASES, PROVIDER_NAMESPACES, TERMINAL, LeaseLost
 from api.db import fetch
-from api.worker import campaign_imports
+from api.integrations.providers.errors import ProviderError, ProviderRecordRedirected
+from api.worker import anilist_refresh, campaign_imports, subject_redirects
 from api.worker.runtime import run
+from api.worker.season_sources import local_today
 from api.worker.session import session_scope
 
 logger = logging.getLogger(__name__)
@@ -47,6 +52,10 @@ async def fetch_step(campaign_id: UUID, owner: str, maximum: int | None, deadlin
     async with session_scope() as session:
         campaign = await campaigns.owned(session, campaign_id, owner, phase="fetching")
         params = campaign.parameters or {}
+        airing_refresh = params.get("airing_refresh") is True
+        bangumi_refresh = airing_refresh and campaign.provider_slug == "bangumi"
+        anilist_checkpoint = airing_refresh and campaign.provider_slug == "anilist"
+        reuse_anilist_people = anilist_checkpoint and local_today().isoweekday() != 7
         limit = (
             max(0, int(maximum))
             if maximum is not None
@@ -79,28 +88,48 @@ async def fetch_step(campaign_id: UUID, owner: str, maximum: int | None, deadlin
                 await work_items.heartbeat(session, item_id, owner)
 
         try:
-            payload = await campaign_imports.fetch_source(
-                campaign.provider_slug,
-                item.cursor,
-                forbidden=bool(policy and policy[0].storage_policy == "forbidden"),
-                progress=progress,
-                scope=session_scope,
-            )
+            forbidden = bool(policy and policy[0].storage_policy == "forbidden")
+            if bangumi_refresh:
+                payload = await campaign_imports.fetch_bangumi_refresh(
+                    item.cursor,
+                    episodes=item.shard == 1,
+                    forbidden=forbidden,
+                    progress=progress,
+                    scope=session_scope,
+                )
+            else:
+                payload = await campaign_imports.fetch_source(
+                    campaign.provider_slug,
+                    item.cursor,
+                    forbidden=forbidden,
+                    progress=progress,
+                    scope=session_scope,
+                    include_related=not airing_refresh,
+                    work_item=item.id if anilist_checkpoint else None,
+                    reuse_people=reuse_anilist_people,
+                )
             async with session_scope() as session:
                 await campaigns.owned(
                     session, campaign_id, owner, phase="fetching", allow_paused=True
                 )
                 await renew(session, campaign_id, owner)
                 await work_items.owned_item(session, item.id, owner)
-                entity_id = await campaign_imports.project_source(
-                    session, campaign.provider_slug, item.cursor, payload
-                )
-                await work_items.succeed(
-                    session,
-                    item.id,
-                    owner,
-                    {"entity_id": str(entity_id), "external_id": item.cursor},
-                )
+                if bangumi_refresh:
+                    entity_id = await campaign_imports.project_bangumi_refresh(
+                        session,
+                        item.cursor,
+                        payload,
+                        work_id=UUID(item.result["entity_id"]) if item.shard == 1 else None,
+                    )
+                else:
+                    entity_id = await campaign_imports.project_source(
+                        session, campaign.provider_slug, item.cursor, payload
+                    )
+                result = {"entity_id": str(entity_id), "external_id": item.cursor}
+                if bangumi_refresh and item.shard == 0:
+                    await work_items.advance(session, item.id, owner, shard=1, result=result)
+                else:
+                    await work_items.succeed(session, item.id, owner, result)
         except LeaseLost:
             raise
         except Exception as error:
@@ -108,6 +137,32 @@ async def fetch_step(campaign_id: UUID, owner: str, maximum: int | None, deadlin
                 await campaigns.owned(
                     session, campaign_id, owner, phase="fetching", allow_paused=True
                 )
+                if campaign.provider_slug == "bangumi" and isinstance(
+                    error, ProviderRecordRedirected
+                ):
+                    await work_items.owned_item(session, item.id, owner)
+                    target = await subject_redirects.apply(session, error)
+                    if target is not None:
+                        await work_items.succeed(
+                            session,
+                            item.id,
+                            owner,
+                            {
+                                "entity_id": str(target),
+                                "external_id": item.cursor,
+                                "redirected_to": str(error.target_id),
+                            },
+                        )
+                        continue
+                if airing_refresh and isinstance(error, ProviderError) and error.status_code == 429:
+                    retry_after = error.retry_after
+                    delay = (
+                        max(1, ceil(retry_after))
+                        if retry_after is not None and isfinite(retry_after)
+                        else 300
+                    )
+                    await work_items.defer_rate_limited(session, item.id, owner, delay=delay)
+                    return False
                 await work_items.fail(
                     session,
                     item.id,
@@ -115,6 +170,9 @@ async def fetch_step(campaign_id: UUID, owner: str, maximum: int | None, deadlin
                     error,
                     max_attempts=positive_int(params.get("max_attempts"), 5),
                 )
+        else:
+            if anilist_checkpoint:
+                await to_thread(anilist_refresh.clear, item.id)
     async with session_scope() as session:
         campaign = await campaigns.owned(session, campaign_id, owner, phase="fetching")
         rows = await fetch(
@@ -186,7 +244,9 @@ async def review(session: AsyncSession, campaign: Any) -> None:
     }
     if campaign.campaign_type == "incremental" and not report["discovery_truncated"]:
         watermark = params.pop("pending_watermark", None)
-        if watermark is not None:
+        if watermark is not None and (
+            params.get("discovery_mode") != "provider_id" or not campaign.failed_items
+        ):
             params["watermark"] = watermark
     await fetch(
         session,
@@ -244,6 +304,11 @@ async def next_delay(session: AsyncSession, campaign: Any) -> int:
     base = positive_int((campaign.parameters or {}).get("step_delay_seconds"), 1)
     if campaign.status != "fetching":
         return base
+    retry_at: datetime | None = campaign.next_run_at
+    if (campaign.parameters or {}).get("airing_refresh") and retry_at is not None:
+        remaining = ceil((retry_at - datetime.now(UTC)).total_seconds())
+        if remaining > 0:
+            return max(base, remaining)
     ready = await fetch(
         session,
         "SELECT 1 FROM sync_work_item WHERE campaign_id=:id "
@@ -286,6 +351,12 @@ async def execute(campaign_id: str, *, max_items: int | None, owner: str) -> Ste
     async with session_scope() as session:
         campaign = await campaigns.get_campaign(session, identifier)
         if campaign.status in TERMINAL:
+            return StepResult(snapshot(campaign), None)
+        if (
+            (campaign.parameters or {}).get("airing_refresh")
+            and campaign.next_run_at
+            and campaign.next_run_at > datetime.now(UTC)
+        ):
             return StepResult(snapshot(campaign), None)
         claimed = await campaigns.claim_campaign(session, identifier, owner, lease_seconds=1200)
         if claimed is None:

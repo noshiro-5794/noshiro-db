@@ -31,6 +31,7 @@ async def ensure_identity(
     kind: str,
     audience: str = "unknown",
     exact_only: bool = True,
+    catalogue_work: bool = False,
 ) -> Any:
     rows = await fetch(
         session,
@@ -59,6 +60,10 @@ async def ensure_identity(
             {"kind": kind, "audience": audience},
         )
         entity_id = created[0].id
+        if catalogue_work:
+            from api.contexts.synchronization.catalogue_changes import new_work
+
+            await new_work(session, entity_id)
     await entities.upsert_representation(session, provider_record_id=record_id, entity_id=entity_id)
     return entity_id
 
@@ -222,7 +227,7 @@ async def project_work(session: AsyncSession, vndb_id: str, data: dict[str, Any]
         external_id=vndb_id,
     )
     entity_id = await ensure_identity(
-        session, record_id, kind="work", audience=mapping.audience(data)
+        session, record_id, kind="work", audience=mapping.audience(data), catalogue_work=True
     )
     projection = Projection(entity_id, record_id, observation_id)
     await entities.ensure_work(session, entity_id=entity_id, work_type="galgame")

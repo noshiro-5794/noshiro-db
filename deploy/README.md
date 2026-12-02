@@ -24,6 +24,12 @@ active sessions. Set the allowed frontend origins, secure refresh cookies,
 and `FORWARDED_ALLOW_IPS` to the reverse proxy address seen by the API
 container. Set `ENABLE_API_DOCS=false` to disable schema and interactive docs.
 
+Compose mounts `${NOSHIRO_DATA_ROOT}/postgres` as the PostgreSQL data root.
+Create this directory when provisioning a new host. For hosts using the former
+`postgres18` path, verify a database backup, stop PostgreSQL, and move the
+existing directory to `postgres` before starting this configuration. Confirm
+the destination is available before the move.
+
 ## Roll out a release
 
 Set the image name, release tag, and absolute environment file path. Carry

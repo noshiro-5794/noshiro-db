@@ -6,12 +6,13 @@ import pytest
 
 from api.contexts.identity import vndb
 from api.contexts.index import resolution
-from api.contexts.ingestion import profiles
+from api.contexts.ingestion import profiles, records
 from api.contexts.synchronization.terms import normalize_key
 from api.db import fetch
 from api.integrations.providers.vndb import VNDBImportBatch
-from api.worker import subject_import
+from api.worker import subject_import, subject_mapping
 from api.worker.vndb_import import import_batch
+from scripts.reproject_bangumi_episode_counts import reproject
 
 SUBJECT = {
     "id": 1,
@@ -93,6 +94,67 @@ async def test_subject_metadata_names_facts_and_rating_history_match_source(bang
         )
     )[0]
     assert decisions.total == decisions.active > 0
+
+
+@pytest.mark.asyncio
+async def test_reprojection_keeps_revision_and_uses_the_declared_episode_count(
+    bangumi_session, monkeypatch
+):
+    session = bangumi_session
+    payload = {**SUBJECT, "eps": 10, "total_episodes": 13}
+    record = await records.record_payload(
+        session,
+        provider_slug="bangumi",
+        namespace_slug="subject",
+        resource_type="subject",
+        external_id=str(payload["id"]),
+        payload=payload,
+    )
+    with monkeypatch.context() as legacy:
+        legacy.setattr(subject_import, "episode_count", lambda _: (13, "/total_episodes"))
+        legacy.setattr(subject_mapping, "episode_count", lambda _: (13, "/total_episodes"))
+        entity_id = await subject_import.project_subject(
+            session, record.record_id, payload, mapper_version="bangumi-subject-v5"
+        )
+
+    async def source_state():
+        (row,) = await fetch(
+            session,
+            """
+            SELECT record.last_seen_at,record.latest_revision_id,pointer.observation_id,
+                   observation.observed_at,revision.payload,profile.episode_count,mapping.mapper_version,
+                   fact.value,evidence.json_pointer
+            FROM provider_record record
+            JOIN provider_revision revision ON revision.id=record.latest_revision_id
+            JOIN provider_current_observation pointer ON pointer.provider_record_id=record.id
+            JOIN provider_observation observation ON observation.id=pointer.observation_id
+            JOIN mapping_run mapping ON mapping.id=observation.mapping_run_id
+            JOIN anime_profile profile ON profile.work_id=:entity
+            JOIN fact_evidence evidence ON evidence.observation_id=pointer.observation_id
+            JOIN fact ON fact.id=evidence.fact_id AND fact.entity_id=:entity
+            JOIN predicate ON predicate.id=fact.predicate_id AND predicate.slug='episode-count'
+            WHERE record.id=:record
+            """,
+            {"record": record.record_id, "entity": entity_id},
+        )
+        return row
+
+    before = await source_state()
+    assert (before.episode_count, before.value, before.json_pointer) == (13, 13, "/total_episodes")
+    args = {"record_id": record.record_id, "revision_id": record.revision_id}
+    assert await reproject(session, **args)
+    assert not await reproject(session, **args)
+    current = await source_state()
+    assert (current.episode_count, current.value, current.json_pointer) == (10, 10, "/eps")
+    assert current.mapper_version == subject_import.MAPPER_VERSION
+    assert current.observation_id != before.observation_id
+    assert current.observed_at == before.observed_at
+    assert current.last_seen_at == before.last_seen_at
+    assert current.latest_revision_id == before.latest_revision_id
+    assert current.payload == before.payload == payload
+    await subject_import.import_subject(session, {**payload, "eps": 12})
+    assert not await reproject(session, **args)
+    assert (await source_state()).episode_count == 12
 
 
 @pytest.mark.asyncio

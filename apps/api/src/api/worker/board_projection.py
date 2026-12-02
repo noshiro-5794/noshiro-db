@@ -11,8 +11,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.contexts.presentation.identity import load_redirects, root_of
 from api.contexts.scheduling import board_rules as rules
+from api.contexts.synchronization.catalogue_changes import quarter_exits
 from api.db import fetch
 from api.worker import calendar_write
+from api.worker.airing_daily import quarter_bounds
 
 
 async def ensure_board(session: AsyncSession, moment: datetime) -> Any:
@@ -244,9 +246,36 @@ async def rebuild(session: AsyncSession, *, now: datetime | None = None) -> dict
                 ),
             },
         )
+        if entries:
+            await enqueue_quarter_exits(session, board)
     return {
         "board_id": str(board.id),
         "season_key": board.season_key,
         "entries": len(entries),
         "candidates": len(bars),
     }
+
+
+async def enqueue_quarter_exits(session: AsyncSession, board: Any) -> int:
+    previous = await fetch(
+        session,
+        """
+        SELECT id,season_key FROM airing_board
+        WHERE status='archived' AND season_key<>'' AND season_key<:current
+        ORDER BY season_key DESC,effective_until DESC NULLS LAST,id DESC LIMIT 1
+        """,
+        {"current": board.season_key},
+    )
+    if not previous:
+        return 0
+    start, end = quarter_bounds(previous[0].season_key)
+    if start is None or end is None:
+        return 0
+    return await quarter_exits(
+        session,
+        previous=previous[0].id,
+        current=board.id,
+        season_key=previous[0].season_key,
+        start=start,
+        end=end,
+    )

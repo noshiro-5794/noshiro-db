@@ -21,6 +21,7 @@ export function SubjectDescriptionSection({ className, subject }: { className?: 
 
   return (
     <DetailSection className={className} id="description" title={t('subject.description')} titleId={titleId}>
+      {formatted ? <Badge className="self-start">{t('subject.aiGeneratedSynopsis')}</Badge> : null}
       {formatted ? (
         <div className="max-w-3xl space-y-3 text-sm leading-7 text-muted-foreground [&_ol]:list-decimal [&_ul]:list-disc [&_li]:ml-5 [&_h3]:font-semibold [&_h4]:font-semibold">
           <ReactMarkdown

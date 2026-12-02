@@ -14,14 +14,17 @@ A ``null`` media means the record is gone, which is a terminal answer, not a fai
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date, timedelta
+from math import isfinite
 from typing import Any
 
 import httpx
 
 from api.integrations.providers.capture import decode_response
-from api.integrations.providers.catalog import CatalogPage, DeltaPage
-from api.integrations.providers.errors import ProviderError
+from api.integrations.providers.catalog import CatalogPage, DeltaPage, IdWindow
+from api.integrations.providers.errors import ProviderError, retry_after_seconds
 from api.integrations.providers.http import client as build_client
 
 CHARACTER_FIELDS = """
@@ -134,6 +137,13 @@ AIRING_QUERY = """
 
 RETRYABLE_CODES = frozenset({"RATE_LIMITED", "INTERNAL_SERVER_ERROR"})
 MAX_ATTEMPTS = 3
+MEDIA_VERSION_QUERY = "query ($id: Int) { Media(id: $id, type: ANIME) { id updatedAt } }"
+
+
+@dataclass(frozen=True, slots=True)
+class MediaProgress:
+    media: dict[str, Any]
+    page: int
 
 
 class AniListClient:
@@ -186,9 +196,13 @@ class AniListClient:
                 provider_error = ProviderError(
                     f"AniList returned {status}: {error.response.text[:500]}",
                     status_code=status,
-                    retry_after=_retry_after(error.response),
+                    retry_after=_rate_limit_delay(error.response)
+                    if status == 429
+                    else retry_after_seconds(error.response.headers),
                     error_code="not_found" if status == 404 else "http_error",
                 )
+                if status == 429 and provider_error.retry_after is not None:
+                    raise provider_error from error
                 if (status == 429 or status >= 500) and attempt < MAX_ATTEMPTS - 1:
                     last_error = provider_error
                     self._sleep(min(30.0, 5.0 * (2**attempt)))
@@ -214,7 +228,9 @@ class AniListClient:
                 raise ProviderError("AniList returned an invalid GraphQL response.")
             errors = payload.get("errors")
             if errors:
-                provider_error, retryable = _graphql_error(errors)
+                provider_error, retryable = _graphql_error(errors, response)
+                if provider_error.status_code == 429 and provider_error.retry_after is not None:
+                    raise provider_error
                 if retryable and attempt < MAX_ATTEMPTS - 1:
                     last_error = provider_error
                     self._sleep(min(30.0, 5.0 * (2**attempt)))
@@ -228,8 +244,63 @@ class AniListClient:
             raise last_error
         raise ProviderError("AniList request exhausted its retry budget.")
 
-    def fetch_media(self, anilist_id: int) -> dict[str, Any]:
-        data = self.query(MEDIA_QUERY, {"id": int(anilist_id)})
+    def fetch_media(
+        self,
+        anilist_id: int,
+        *,
+        combine_connections: bool = False,
+        resume: MediaProgress | None = None,
+        checkpoint: Callable[[MediaProgress], None] | None = None,
+        prior: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if combine_connections and resume and resume.media.get("id") == anilist_id:
+            version = resume.media.get("updatedAt")
+            if type(version) is int and version > 0:
+                current = self._media_response(MEDIA_VERSION_QUERY, anilist_id)
+                if current.get("updatedAt") == version:
+                    self._collect_connections(resume.media, page=resume.page, checkpoint=checkpoint)
+                    return resume.media
+        result = self._media_response(MEDIA_QUERY, anilist_id)
+        if combine_connections:
+            if prior is not None:
+                self._reuse_people(result, prior)
+            self._collect_connections(result, page=1, checkpoint=checkpoint)
+        else:
+            for connection, (items_key, fields, page_size) in CONNECTION_FIELDS.items():
+                self._collect_connection(result, connection, items_key, fields, page_size)
+        return result
+
+    @classmethod
+    def _reuse_people(cls, media: dict[str, Any], prior: dict[str, Any]) -> None:
+        version = media.get("updatedAt")
+        if (
+            type(version) is not int
+            or version <= 0
+            or (media["id"], version) != (prior.get("id"), prior.get("updatedAt"))
+        ):
+            return
+        for connection in ("characters", "staff"):
+            first, saved = media.get(connection), prior.get(connection)
+            if (
+                not isinstance(first, dict)
+                or not cls._has_next_page(first)
+                or not isinstance(saved, dict)
+            ):
+                continue
+            metadata = saved.get("pageInfo") or {}
+            page, complete = first.get("edges"), saved.get("edges")
+            if (
+                metadata.get("hasNextPage") is False
+                and isinstance(page, list)
+                and bool(page)
+                and isinstance(complete, list)
+                and len(complete) >= len(page)
+                and page == complete[: len(page)]
+            ):
+                media[connection] = saved
+
+    def _media_response(self, query: str, anilist_id: int) -> dict[str, Any]:
+        data = self.query(query, {"id": int(anilist_id)})
         media = data.get("Media")
         if not isinstance(media, dict):
             raise ProviderError(
@@ -237,10 +308,72 @@ class AniListClient:
                 status_code=404,
                 error_code="not_found",
             )
-        result: dict[str, Any] = media
-        for connection, (items_key, fields, page_size) in CONNECTION_FIELDS.items():
-            self._collect_connection(result, connection, items_key, fields, page_size)
-        return result
+        if media.get("id") != anilist_id:
+            raise ProviderError("AniList response changed media identity.")
+        return media
+
+    def _collect_connections(
+        self,
+        media: dict[str, Any],
+        *,
+        page: int,
+        checkpoint: Callable[[MediaProgress], None] | None,
+    ) -> None:
+        pending = {
+            key: options
+            for key, options in CONNECTION_FIELDS.items()
+            if self._has_next_page(media.get(key))
+        }
+        if page == 1 and pending and checkpoint is not None:
+            checkpoint(MediaProgress(media, page))
+        while pending:
+            page += 1
+            selections = " ".join(
+                f"{key}(page: $page, perPage: {size}) {{ pageInfo {{ hasNextPage }} {fields} }}"
+                for key, (_, fields, size) in pending.items()
+            )
+            data = self.query(
+                "query ($id: Int, $page: Int) {"
+                f" Media(id: $id, type: ANIME) {{ id updatedAt {selections} }} }}",
+                {"id": media["id"], "page": page},
+            )
+            if isinstance(next_media := data.get("Media"), dict):
+                version = next_media.get("updatedAt")
+                if type(version) is int and media.get("updatedAt") != version:
+                    raise ProviderError(
+                        "AniList media changed during pagination.",
+                        error_code="incomplete_collection",
+                    )
+            pending = {
+                key: options
+                for key, options in pending.items()
+                if self._append_connection_page(media, data, key, options[0])
+            }
+            if checkpoint is not None:
+                checkpoint(MediaProgress(media, page))
+
+    @staticmethod
+    def _has_next_page(connection: Any) -> bool:
+        return isinstance(connection, dict) and bool(
+            (connection.get("pageInfo") or {}).get("hasNextPage")
+        )
+
+    @classmethod
+    def _append_connection_page(
+        cls, media: dict[str, Any], response: dict[str, Any], connection: str, items_key: str
+    ) -> bool:
+        next_media = response.get("Media")
+        if not isinstance(next_media, dict) or next_media.get("id") != media["id"]:
+            raise ProviderError("AniList connection response changed media identity.")
+        current = next_media.get(connection)
+        if not isinstance(current, dict) or not isinstance(current.get(items_key), list):
+            raise ProviderError(f"AniList returned an invalid {connection} page.")
+        has_next = cls._has_next_page(current)
+        if not current[items_key] and has_next:
+            raise ProviderError(f"AniList returned an empty nonterminal {connection} page.")
+        media[connection].setdefault(items_key, []).extend(current[items_key])
+        media[connection]["pageInfo"] = current.get("pageInfo") or {}
+        return has_next
 
     def _collect_connection(
         self, media: dict[str, Any], connection: str, items_key: str, fields: str, page_size: int
@@ -249,7 +382,8 @@ class AniListClient:
         if not isinstance(current, dict):
             return
         page = 1
-        while (current.get("pageInfo") or {}).get("hasNextPage"):
+        has_next = self._has_next_page(current)
+        while has_next:
             page += 1
             query = f"""
             query ($id: Int, $page: Int, $perPage: Int) {{
@@ -263,16 +397,7 @@ class AniListClient:
             }}
             """
             data = self.query(query, {"id": media["id"], "page": page, "perPage": page_size})
-            next_media = data.get("Media")
-            if not isinstance(next_media, dict) or next_media.get("id") != media["id"]:
-                raise ProviderError("AniList connection response changed media identity.")
-            current = next_media.get(connection)
-            if not isinstance(current, dict) or not isinstance(current.get(items_key), list):
-                raise ProviderError(f"AniList returned an invalid {connection} page.")
-            if not current[items_key] and (current.get("pageInfo") or {}).get("hasNextPage"):
-                raise ProviderError(f"AniList returned an empty nonterminal {connection} page.")
-            media[connection].setdefault(items_key, []).extend(current[items_key])
-            media[connection]["pageInfo"] = current.get("pageInfo") or {}
+            has_next = self._append_connection_page(media, data, connection, items_key)
 
     DELTA_START_WATERMARK = 19400101
 
@@ -293,6 +418,21 @@ class AniListClient:
           id
           startDate { year month day }
         }
+      }
+    }
+    """
+
+    ID_CEILING_QUERY = """
+    query {
+      Page(page: 1, perPage: 1) { media(type: ANIME, sort: ID_DESC) { id } }
+    }
+    """
+
+    ID_WINDOW_QUERY = """
+    query ($ids: [Int!]!, $count: Int!) {
+      Page(page: 1, perPage: $count) {
+        pageInfo { hasNextPage }
+        media(type: ANIME, id_in: $ids, sort: ID) { id }
       }
     }
     """
@@ -351,6 +491,40 @@ class AniListClient:
             if isinstance(page_info.get("total"), int)
             else None,
         )
+
+    def discover_new_anime_ids(
+        self, *, watermark: str, cursor: str | None = None, page_size: int = 50
+    ) -> DeltaPage:
+        """Check a fixed ID range, including new records with an older start date."""
+        ceiling = 0
+        if cursor is None:
+            latest = self.query(self.ID_CEILING_QUERY, {})
+            page = latest.get("Page")
+            media = page.get("media") if isinstance(page, dict) else None
+            if not isinstance(media, list) or len(media) != 1:
+                raise ProviderError("AniList returned an invalid catalogue ID ceiling.")
+            identifier = media[0].get("id") if isinstance(media[0], dict) else None
+            if type(identifier) is not int or identifier < 1:
+                raise ProviderError("AniList returned an invalid catalogue ID ceiling.")
+            ceiling = identifier
+        window = IdWindow.open(
+            watermark=watermark, cursor=cursor, ceiling=ceiling, size=min(page_size, 50)
+        )
+        if not window.ids:
+            return window.page(())
+        data = self.query(self.ID_WINDOW_QUERY, {"ids": list(window.ids), "count": len(window.ids)})
+        page = data.get("Page")
+        if not isinstance(page, dict):
+            raise ProviderError("AniList returned an invalid catalogue ID window.")
+        media, pagination = page.get("media"), page.get("pageInfo")
+        if not isinstance(media, list) or not isinstance(pagination, dict):
+            raise ProviderError("AniList returned an incomplete catalogue ID window.")
+        found = [item.get("id") if isinstance(item, dict) else None for item in media]
+        if pagination.get("hasNextPage") is not False or any(
+            type(identifier) is not int or identifier not in window.ids for identifier in found
+        ):
+            raise ProviderError("AniList returned inconsistent catalogue IDs.")
+        return window.page(tuple(str(identifier) for identifier in dict.fromkeys(found)))
 
     def discover_anime_delta_page(
         self, *, watermark: str, cursor: str | None = None, page_size: int = 50
@@ -429,7 +603,7 @@ class AniListClient:
             self._http = None
 
 
-def _graphql_error(errors: Any) -> tuple[ProviderError, bool]:
+def _graphql_error(errors: Any, response: httpx.Response) -> tuple[ProviderError, bool]:
     """Translate a GraphQL ``errors`` array into one error and whether to retry it."""
     first = errors[0] if isinstance(errors, list) and errors else errors
     detail = str(first)[:500]
@@ -448,18 +622,26 @@ def _graphql_error(errors: Any) -> tuple[ProviderError, bool]:
         for error in (errors if isinstance(errors, list) else [errors])
         if isinstance(error, dict) and isinstance(error.get("extensions"), dict)
     }
+    if "RATE_LIMITED" in codes or (isinstance(first, dict) and first.get("status") == 429):
+        return ProviderError(
+            f"AniList GraphQL error: {detail}",
+            status_code=429,
+            retry_after=_rate_limit_delay(response),
+        ), True
     retryable = bool(codes & RETRYABLE_CODES)
-    status = 429 if "RATE_LIMITED" in codes else (503 if retryable else None)
-    return ProviderError(f"AniList GraphQL error: {detail}", status_code=status), retryable
+    return ProviderError(
+        f"AniList GraphQL error: {detail}", status_code=503 if retryable else None
+    ), retryable
 
 
-def _retry_after(response: httpx.Response) -> float | None:
-    value = response.headers.get("retry-after")
-    if not value:
-        return None
+def _rate_limit_delay(response: httpx.Response) -> float | None:
+    delay = retry_after_seconds(response.headers)
+    if delay is not None and isfinite(delay):
+        return delay
     try:
-        return max(0.0, float(value))
-    except (TypeError, ValueError):
+        reset_at = float(response.headers["x-ratelimit-reset"])
+        return max(0.0, reset_at - time.time()) if isfinite(reset_at) else None
+    except (KeyError, ValueError):
         return None
 
 

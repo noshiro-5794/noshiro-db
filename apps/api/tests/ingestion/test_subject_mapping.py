@@ -116,3 +116,10 @@ def test_absent_values_contribute_no_fact() -> None:
     assert "release-date" not in facts
     assert "episode-count" not in facts
     assert "platform" not in facts
+
+
+def test_only_positive_integer_volume_counts_contribute_a_fact() -> None:
+    for value in (0, -1, True, "2"):
+        assert "volumes" not in work_facts(map_subject({"type": 1, "volumes": value}))
+
+    assert work_facts(map_subject({"type": 1, "volumes": 2}))["volumes"] == (2, "number")

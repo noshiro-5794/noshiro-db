@@ -148,7 +148,11 @@ services:
       start_period: 10s
     volumes:
       # 18 keeps PGDATA under /var/lib/postgresql/18/docker, so the mount is the parent.
-      - ${NOSHIRO_DATA_ROOT:-/vol1/1000/services/noshiro-db/data}/postgres18:/var/lib/postgresql
+      - type: bind
+        source: ${NOSHIRO_DATA_ROOT:-/vol1/1000/services/noshiro-db/data}/postgres
+        target: /var/lib/postgresql
+        bind:
+          create_host_path: false
     networks:
       - noshiro_net
 

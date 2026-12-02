@@ -10,11 +10,11 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.contexts.synchronization.campaigns import get_campaign
-from api.contexts.synchronization.discovery import discover_page
+from api.contexts.synchronization.discovery import discover_new_anime_ids, discover_page
 from api.contexts.synchronization.domain import LeaseLost
 from api.contexts.synchronization.work_items import enqueue_page
 from api.db import fetch
-from api.integrations.providers.catalog import DeltaPage
+from api.integrations.providers.catalog import CatalogPage, DeltaPage
 
 
 def positive_int(value: Any, default: int) -> int:
@@ -44,13 +44,26 @@ async def discover_step(session: AsyncSession, campaign_id: UUID, owner: str) ->
             return True
         cursor = discovery.get("next_cursor")
         delta = campaign.campaign_type == "incremental"
-        page = await discover_page(
-            session,
-            campaign.provider_slug,
-            cursor=cursor,
-            page_size=positive_int(params.get("page_size"), 100),
-            watermark=str(params.get("watermark") or "0") if delta else None,
-        )
+        by_id = delta and params.get("discovery_mode") == "provider_id"
+        page_size = positive_int(params.get("page_size"), 100)
+        watermark = str(params.get("watermark") or "0")
+        page: CatalogPage | DeltaPage
+        if by_id:
+            page = await discover_new_anime_ids(
+                session,
+                campaign.provider_slug,
+                cursor=cursor,
+                page_size=page_size,
+                watermark=watermark,
+            )
+        else:
+            page = await discover_page(
+                session,
+                campaign.provider_slug,
+                cursor=cursor,
+                page_size=page_size,
+                watermark=watermark if delta else None,
+            )
         # The provider call does not hold a campaign lock. Check ownership and controls
         # again before atomically recording both the page and its next cursor.
         rows = await fetch(
@@ -75,7 +88,8 @@ async def discover_step(session: AsyncSession, campaign_id: UUID, owner: str) ->
                 params["pending_watermark"] = pending
                 window = positive_int(params.get("delta_window_pages"), 80)
                 if (
-                    page.next_cursor
+                    not by_id
+                    and page.next_cursor
                     and pages % window == 0
                     and int(pending) > int(params.get("watermark") or "0")
                 ):
@@ -87,7 +101,7 @@ async def discover_step(session: AsyncSession, campaign_id: UUID, owner: str) ->
             discovery["truncated"] = bool(discovery["next_cursor"])
             discovery["next_cursor"] = None
             params.pop("pending_watermark", None)
-        if delta and not discovery["next_cursor"] and not discovery.get("truncated"):
+        if delta and not by_id and not discovery["next_cursor"] and not discovery.get("truncated"):
             params.setdefault("pending_watermark", str(int(time())))
         params["discovery"] = discovery
         await fetch(

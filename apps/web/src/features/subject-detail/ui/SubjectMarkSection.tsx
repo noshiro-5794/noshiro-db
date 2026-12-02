@@ -13,6 +13,7 @@ import { ErrorState, LoadingState } from '@/shared/ui/FeedbackState';
 import { StarRatingDisplay } from './RatingStars';
 
 export function SubjectMarkSection({
+  collectionAvailable,
   className,
   context,
   finishedCount,
@@ -24,6 +25,7 @@ export function SubjectMarkSection({
   onEdit,
   onRetry,
 }: {
+  collectionAvailable: boolean;
   className?: string;
   context: UserSubjectContext | undefined;
   finishedCount: number;
@@ -58,7 +60,7 @@ export function SubjectMarkSection({
 
   return (
     <DetailSection
-      actions={action}
+      actions={collectionAvailable || userSubject ? action : undefined}
       className={className}
       id="mark"
       meta={markMeta}
@@ -126,7 +128,11 @@ export function SubjectMarkSection({
       {!isLoading && !isError && !userSubject ? (
         <div className="flex min-h-12 items-center gap-2 rounded-sm bg-muted px-3 py-3 text-sm text-muted-foreground">
           <Star aria-hidden="true" className="size-4 shrink-0 text-[var(--ui-accent-text)]" />
-          <span>{isAuthenticated ? t('subject.notMarked') : t('subject.loginToMark')}</span>
+          <span>
+            {collectionAvailable
+              ? t(isAuthenticated ? 'subject.notMarked' : 'subject.loginToMark')
+              : t('subject.collectionPending')}
+          </span>
         </div>
       ) : null}
     </DetailSection>

@@ -7,12 +7,9 @@ from typing import Any
 
 from celery import shared_task
 
-from api.shared.dispatch import publish
 from api.worker.candidates import ProviderCandidateService
 from api.worker.runtime import run
 from api.worker.session import session_scope
-
-EVALUATE_TASK = "apps.ai.tasks.evaluate_match_candidate_task"
 
 
 async def sweep(limit: int | None) -> dict[str, Any]:
@@ -27,15 +24,9 @@ async def sweep(limit: int | None) -> dict[str, Any]:
             "mal_anime": await service.generate_mal_bangumi_candidates(limit=per_leg),
             "vndb_galgame": await service.generate_galgame_candidates(limit=per_leg),
         }
-    # Publish after commit so a worker never receives an id whose transaction is still open.
-    created = [str(value) for leg in legs.values() for value in leg["created_ids"]]
-    dispatched = 0
-    for candidate_id in created:
-        if publish(EVALUATE_TASK, {"candidate_id": candidate_id}, queue="ai"):
-            dispatched += 1
     return {
-        "candidates_created": len(created),
-        "ai_evaluations_dispatched": dispatched,
+        "candidates_created": sum(len(leg["created_ids"]) for leg in legs.values()),
+        "ai_evaluations_dispatched": 0,
         "legs": {
             name: {
                 "window": leg["window"],

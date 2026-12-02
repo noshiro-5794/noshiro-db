@@ -1,24 +1,19 @@
-"""Which records the daily refresh should touch, for the board that is on air.
-
-Ported from `AiringDailySyncService.board_targets`. The selection is the part worth
-comparing first: it decides which of the three providers' records get refreshed every day,
-and a different answer means a different slice of the board goes stale.
-
-The rule is: take the works on the active board — from its observation **and** from any
-explicit board entries — then their active representations at a supported provider, one
-target per ``provider:external_id``.
-"""
+"""Refresh active-quarter anime and continuing works on the airing board."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, date, datetime, time
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.contexts.synchronization import campaigns, work_items
 from api.db import fetch
 
 SUPPORTED_PROVIDER_SLUGS = ("bangumi", "anilist", "mal")
+CAMPAIGN_PREFIX = "quarter-refresh:"
 
 
 @dataclass(frozen=True)
@@ -26,6 +21,17 @@ class AiringTarget:
     provider_slug: str
     external_id: str
     work_id: Any
+
+
+def quarter_bounds(season_key: str) -> tuple[date | None, date | None]:
+    year, separator, quarter = season_key.partition("Q")
+    if not separator or len(year) != 4 or not year.isascii() or not year.isdigit():
+        return None, None
+    if quarter not in {"1", "2", "3", "4"} or not 1 <= int(year) < 9999:
+        return None, None
+    start = date(int(year), (int(quarter) - 1) * 3 + 1, 1)
+    end = date(start.year + 1, 1, 1) if start.month == 10 else date(start.year, start.month + 3, 1)
+    return start, end
 
 
 async def board_targets(session: AsyncSession) -> tuple[list[AiringTarget], str | None]:
@@ -37,37 +43,38 @@ async def board_targets(session: AsyncSession) -> tuple[list[AiringTarget], str 
     if not boards:
         return [], None
     board = boards[0]
-    work_ids: set[Any] = set()
-    if board.observation_id is not None:
-        rows = await fetch(
-            session,
-            "SELECT DISTINCT work_id FROM airing_event WHERE observation_id = :o",
-            {"o": board.observation_id},
-        )
-        work_ids.update(row.work_id for row in rows)
-    entries = await fetch(
-        session,
-        "SELECT DISTINCT work_id FROM airing_board_entry WHERE board_id = :b",
-        {"b": board.id},
-    )
-    work_ids.update(row.work_id for row in entries)
-    if not work_ids:
-        return [], board.season_key
-
+    start, end = quarter_bounds(board.season_key)
     rows = await fetch(
         session,
         """
+        WITH RECURSIVE seed(id) AS (
+            SELECT work_id FROM airing_event WHERE observation_id=:observation
+            UNION
+            SELECT work_id FROM airing_board_entry WHERE board_id=:board
+            UNION
+            SELECT work_id FROM anime_profile
+            WHERE premiered_on>=CAST(:start AS date) AND premiered_on<CAST(:end AS date)
+        ), included(id) AS (
+            SELECT id FROM seed
+            UNION
+            SELECT CASE WHEN m.source_entity_id=included.id THEN m.target_entity_id
+                        ELSE m.source_entity_id END
+            FROM included JOIN entity_identity_membership m
+              ON m.is_active AND included.id IN (m.source_entity_id,m.target_entity_id)
+        )
         SELECT p.slug AS provider_slug, r.external_id AS external_id,
                rep.entity_id AS work_id
-        FROM entity_representation AS rep
+        FROM included JOIN entity_representation AS rep ON rep.entity_id=included.id
         JOIN provider_record AS r ON r.id = rep.provider_record_id
         JOIN provider_namespace AS ns ON ns.id = r.namespace_id
         JOIN provider AS p ON p.id = ns.provider_id
-        WHERE rep.entity_id = ANY(:works) AND rep.is_active
-          AND r.status = 'active' AND p.slug = ANY(:providers)
-        ORDER BY r.external_id
+        JOIN entity e ON e.id=rep.entity_id AND e.lifecycle='active'
+        WHERE rep.is_active AND r.status='active' AND p.is_enabled
+          AND ((p.slug='bangumi' AND ns.slug='subject')
+            OR (p.slug IN ('mal','anilist') AND ns.slug='anime'))
+        ORDER BY p.slug,r.external_id,rep.entity_id
         """,
-        {"works": list(work_ids), "providers": list(SUPPORTED_PROVIDER_SLUGS)},
+        {"observation": board.observation_id, "board": board.id, "start": start, "end": end},
     )
     seen: set[str] = set()
     targets: list[AiringTarget] = []
@@ -87,108 +94,10 @@ async def board_targets(session: AsyncSession) -> tuple[list[AiringTarget], str 
     return targets, board.season_key
 
 
-TASK_NAME = "airing_daily"
-DEFAULT_SHARD = "airing"
-IDLE = "idle"
-RUNNING = "running"
-FINISHED = "finished"
-FAILED = "failed"
-
-
-def shard_for(now: Any, *, season_key: str | None = None) -> str:
-    """The state row for one day of one season: ``airing_daily:<date>:<season>``.
-
-    A new date starts a new shard, and a season rollover changes the suffix, which is what
-    makes the window restart without anyone clearing anything.
-    """
-    date_part = now.date().isoformat() if hasattr(now, "date") else str(now)[:10]
-    suffix = (season_key or "").strip() or DEFAULT_SHARD
-    return f"{TASK_NAME}:{date_part}:{suffix}"
-
-
-async def start_window(
-    session: AsyncSession, *, shard: str, total_count: int, batch_size: int
-) -> tuple[int, int] | None:
-    """Claim the next batch, or None when a window is already running."""
-    rows = await fetch(
-        session,
-        "SELECT id, current_id, status FROM sync_state"
-        " WHERE task_name = :task AND shard = :shard FOR UPDATE",
-        {"task": TASK_NAME, "shard": shard},
-    )
-    if not rows:
-        await fetch(
-            session,
-            "INSERT INTO sync_state (task_name, shard, current_id, end_id, status,"
-            " fail_count, updated_at) VALUES (:task, :shard, 0, 0, :idle, 0, now())"
-            " RETURNING id",
-            {"task": TASK_NAME, "shard": shard, "idle": IDLE},
-        )
-        current_id = 0
-        status = IDLE
-    else:
-        current_id = rows[0].current_id
-        status = rows[0].status
-    if status == RUNNING:
-        return None
-    if status == FINISHED or current_id >= total_count:
-        return total_count, total_count - 1
-    start = max(0, current_id)
-    end = min(start + max(1, batch_size) - 1, total_count - 1)
-    await fetch(
-        session,
-        "UPDATE sync_state SET end_id = :end, status = :running, updated_at = now()"
-        " WHERE task_name = :task AND shard = :shard RETURNING id",
-        {"end": end, "running": RUNNING, "task": TASK_NAME, "shard": shard},
-    )
-    return start, end
-
-
-async def finish_window(
-    session: AsyncSession, *, shard: str, current_id: int, finished: bool
-) -> None:
-    await fetch(
-        session,
-        "UPDATE sync_state SET current_id = :current, status = :status,"
-        " updated_at = now() WHERE task_name = :task AND shard = :shard RETURNING id",
-        {
-            "current": current_id,
-            "status": FINISHED if finished else IDLE,
-            "task": TASK_NAME,
-            "shard": shard,
-        },
-    )
-
-
-async def fail_window(session: AsyncSession, *, shard: str, current_id: int) -> None:
-    await fetch(
-        session,
-        "UPDATE sync_state SET current_id = :current, status = :failed,"
-        " fail_count = fail_count + 1, updated_at = now()"
-        " WHERE task_name = :task AND shard = :shard RETURNING id",
-        {"current": current_id, "failed": FAILED, "task": TASK_NAME, "shard": shard},
-    )
-
-
-async def sync_day(
-    session: AsyncSession,
-    *,
-    now: Any,
-    batch_size: int,
-    fetch_anime: Any,
-    fetch_media: Any,
-    fetch_subject: Any,
-    import_anime: Any,
-    import_media: Any,
-    import_subject: Any,
-) -> dict[str, Any]:
-    """Refresh one window of the board's targets, then record how far it got.
-
-    The importers are passed in rather than constructed here so the whole flow can be
-    driven without a network, and so this module never grows a second copy of the mapping
-    rules. A failed target stops the window so a later invocation retries it. The cursor
-    advances only after a successful import.
-    """
+async def schedule_refresh(
+    session: AsyncSession, *, today: date, batch_size: int
+) -> dict[str, UUID]:
+    """Freeze a provider's current season targets before handing them to its campaign."""
     from api.worker import board_projection
 
     unprojected = await fetch(
@@ -200,60 +109,81 @@ async def sync_day(
         {},
     )
     if unprojected:
-        await board_projection.rebuild(session, now=now)
-    targets, season_key = await board_targets(session)
-    shard = shard_for(now, season_key=season_key)
-    if not targets:
-        return {"shard": shard, "selected": 0, "processed": 0, "failed": 0, "finished": True}
-    window = await start_window(
-        session, shard=shard, total_count=len(targets), batch_size=batch_size
+        await board_projection.rebuild(session, now=datetime.combine(today, time.min, tzinfo=UTC))
+    targets, season = await board_targets(session)
+    if season is None:
+        return {}
+    prefix = f"{CAMPAIGN_PREFIX}{season}:"
+    key = prefix + today.isoformat()
+    await fetch(
+        session,
+        """
+        UPDATE sync_campaign SET status='cancelled',finished_at=now(),updated_at=now(),
+            next_run_at=NULL,lease_owner='',lease_expires_at=NULL
+        WHERE idempotency_key LIKE :all_seasons AND idempotency_key NOT LIKE :active_season
+          AND status=ANY(CAST(:statuses AS text[])) RETURNING id
+        """,
+        {
+            "all_seasons": CAMPAIGN_PREFIX + "%",
+            "active_season": prefix + "%",
+            "statuses": ["queued", "discovering", "fetching"],
+        },
     )
-    if window is None:
-        return {"shard": shard, "selected": len(targets), "running": True}
-    start, end = window
-    processed = 0
-    failed = 0
-    consumed = start
-    try:
-        for index in range(start, end + 1):
-            target = targets[index]
-            if target.provider_slug == "mal":
-                media = await fetch_anime(int(target.external_id))
-                await import_anime(session, media)
-            elif target.provider_slug == "anilist":
-                media = await fetch_media(int(target.external_id))
-                await import_media(session, media)
-            else:
-                subject = await fetch_subject(int(target.external_id))
-                await import_subject(session, subject)
-            processed += 1
-            consumed = index + 1
-    except Exception:
-        await fail_window(session, shard=shard, current_id=consumed)
-        raise
-    finished = consumed >= len(targets)
-    await finish_window(session, shard=shard, current_id=consumed, finished=finished)
-    return {
-        "shard": shard,
-        "selected": len(targets),
-        "processed": processed,
-        "failed": failed,
-        "finished": finished,
-    }
-
-
-__all__ = [
-    "DEFAULT_SHARD",
-    "FAILED",
-    "FINISHED",
-    "IDLE",
-    "RUNNING",
-    "SUPPORTED_PROVIDER_SLUGS",
-    "AiringTarget",
-    "board_targets",
-    "fail_window",
-    "finish_window",
-    "shard_for",
-    "start_window",
-    "sync_day",
-]
+    due = {}
+    for provider in SUPPORTED_PROVIDER_SLUGS:
+        identifiers = [target.external_id for target in targets if target.provider_slug == provider]
+        if not identifiers:
+            continue
+        await fetch(
+            session,
+            "SELECT pg_advisory_xact_lock(hashtextextended(:key,0))",
+            {"key": CAMPAIGN_PREFIX + provider},
+        )
+        rows = await fetch(
+            session,
+            """
+            SELECT c.id,c.status,c.idempotency_key,
+                (c.lease_expires_at IS NULL OR c.lease_expires_at<=now())
+                AND coalesce(c.next_run_at,c.updated_at)<=now()-interval '5 minutes' AS due
+            FROM sync_campaign c JOIN provider p ON p.slug=c.provider_slug
+            WHERE c.provider_slug=:provider AND c.idempotency_key LIKE :prefix
+              AND p.is_enabled AND p.storage_policy<>'forbidden'
+            ORDER BY c.created_at DESC,c.id DESC LIMIT 1
+            """,
+            {"provider": provider, "prefix": prefix + "%"},
+        )
+        if rows:
+            latest = rows[0]
+            if latest.status == "paused":
+                continue
+            if latest.status not in {"completed", "failed", "cancelled"}:
+                if latest.due:
+                    due[provider] = latest.id
+                continue
+            if latest.idempotency_key == key:
+                continue
+        allowed = await fetch(
+            session,
+            "SELECT 1 FROM provider WHERE slug=:slug AND is_enabled "
+            "AND storage_policy<>'forbidden'",
+            {"slug": provider},
+        )
+        if not allowed:
+            continue
+        campaign = await campaigns.create_campaign(
+            session,
+            provider=provider,
+            campaign_type="incremental",
+            ai_mode="off",
+            idempotency_key=key,
+            parameters={
+                "airing_refresh": True,
+                "fetch_batch_size": batch_size,
+                "step_budget_seconds": 90,
+            },
+        )
+        if await campaigns.transition(session, campaign, "queued", "discovering"):
+            await work_items.enqueue_page(session, campaign, 0, identifiers)
+            await campaigns.transition(session, campaign, "discovering", "fetching")
+            due[provider] = campaign
+    return due

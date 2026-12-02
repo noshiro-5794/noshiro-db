@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
 from typing import Any
@@ -20,6 +21,7 @@ from .work_fields import MAX_FIELDS, FieldChoice, save_choices
 MAX_DESCRIPTION_CHARS = 2000
 NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
 CJK = ("zh", "ja", "ko")
+COPIED_PASSAGE_LENGTH = 80
 
 
 @dataclass(slots=True)
@@ -35,6 +37,39 @@ class DisplayProposal:
 
 def _description_values(bundle: dict[str, Any], ids: list[int]) -> str:
     return " ".join(item["text"] for item in bundle["descriptions"] if item["id"] in ids)
+
+
+def _description_numbers(text: str, names: dict[int, Any]) -> set[str]:
+    content = unicodedata.normalize("NFKC", text).casefold()
+    for name in names.values():
+        if not (name.get("is_original") or name.get("is_official")):
+            continue
+        title = unicodedata.normalize("NFKC", name["text"]).casefold().strip()
+        if NUMBER.search(title) and any(character.isalpha() for character in title):
+            content = re.sub(rf"(?<![a-z0-9]){re.escape(title)}(?![a-z0-9])", " ", content)
+    return set(NUMBER.findall(content))
+
+
+def _comparison_text(value: str) -> str:
+    return "".join(
+        character
+        for character in unicodedata.normalize("NFKC", value).casefold()
+        if character.isalnum()
+    )
+
+
+def copies_source_synopsis(text: str, sources: list[str]) -> bool:
+    content = _comparison_text(text)
+    for source in sources:
+        original = _comparison_text(source)
+        if len(original) >= 25 and original in content:
+            return True
+        if len(content) >= COPIED_PASSAGE_LENGTH and any(
+            content[index : index + COPIED_PASSAGE_LENGTH] in original
+            for index in range(len(content) - COPIED_PASSAGE_LENGTH + 1)
+        ):
+            return True
+    return False
 
 
 def validate(bundle: dict[str, Any], proposal: DisplayProposal, *, language: str = "") -> list[str]:
@@ -55,10 +90,18 @@ def validate(bundle: dict[str, Any], proposal: DisplayProposal, *, language: str
             errors.append(f"description cites unknown rows: {unknown}")
         if len(proposal.description_text) > MAX_DESCRIPTION_CHARS:
             errors.append("description is too long")
-        cited = set(NUMBER.findall(_description_values(bundle, proposal.description_source_ids)))
-        missing = sorted(set(NUMBER.findall(proposal.description_text)) - cited)
+        cited = NUMBER.findall(
+            unicodedata.normalize(
+                "NFKC", _description_values(bundle, proposal.description_source_ids)
+            )
+        )
+        missing = sorted(_description_numbers(proposal.description_text, names) - set(cited))
         if missing:
             errors.append(f"description states numbers no fact supports: {missing}")
+        if proposal.is_machine_generated and copies_source_synopsis(
+            proposal.description_text, [item["text"] for item in bundle["descriptions"]]
+        ):
+            errors.append("description reproduces a source synopsis")
 
     if len(proposal.fields) > MAX_FIELDS:
         errors.append("too many display fields")
@@ -195,8 +238,11 @@ async def activate(
     reviewed_by: int | None = None,
 ) -> int | None:
     """Approve an evidence-current draft and switch the publication pointer atomically."""
+    # Draft inserts already hold foreign-key locks on the work.
     await fetch(
-        session, "SELECT id FROM entity WHERE id = :entity FOR UPDATE", {"entity": entity_id}
+        session,
+        "SELECT id FROM entity WHERE id = :entity FOR NO KEY UPDATE",
+        {"entity": entity_id},
     )
     draft = await fetch(
         session,
@@ -221,7 +267,24 @@ async def activate(
     )
     if current["input_hash"] != draft[0].input_hash:
         return None
-    identifier = int(draft[0].id)
+    return await publish_revision(
+        session,
+        entity_id=entity_id,
+        language=language,
+        revision_id=int(draft[0].id),
+        reviewed_by=reviewed_by,
+    )
+
+
+async def publish_revision(
+    session: AsyncSession,
+    *,
+    entity_id: UUID,
+    language: str,
+    revision_id: int,
+    reviewed_by: int | None = None,
+) -> int:
+    """Switch the pointer after its caller holds the entity lock and validates the draft."""
     await fetch(
         session,
         """
@@ -230,7 +293,7 @@ async def activate(
         WHERE id = :id
         RETURNING id
         """,
-        {"id": identifier, "reviewer": reviewed_by},
+        {"id": revision_id, "reviewer": reviewed_by},
     )
     await fetch(
         session,
@@ -241,6 +304,6 @@ async def activate(
         SET revision_id = EXCLUDED.revision_id, published_at = EXCLUDED.published_at
         RETURNING revision_id
         """,
-        {"entity": entity_id, "language": language, "id": identifier},
+        {"entity": entity_id, "language": language, "id": revision_id},
     )
-    return identifier
+    return revision_id

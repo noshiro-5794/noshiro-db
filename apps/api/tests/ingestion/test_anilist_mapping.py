@@ -54,3 +54,11 @@ def test_absent_fields_contribute_nothing() -> None:
     facts = fact_candidates({"id": 2})
     assert "anilist-id-mal" not in facts
     assert "episode-count" not in facts
+
+
+def test_month_precision_does_not_become_a_day_fact() -> None:
+    facts = fact_candidates(
+        {"startDate": {"year": 2020, "month": 6}, "endDate": {"year": 2020, "month": 8}}
+    )
+    assert "release-date" not in facts
+    assert "end-date" not in facts

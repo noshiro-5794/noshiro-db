@@ -1,6 +1,7 @@
 """Atomic Bangumi work projection and explicit-ID reconciliation."""
 
 import json
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
@@ -12,19 +13,19 @@ from api.contexts.ingestion import metadata as presentation
 from api.contexts.ingestion import observations as ingestion
 from api.db import fetch
 from api.shared.title_language import title_language
-from api.worker.subject_mapping import map_subject, work_facts
+from api.worker.subject_mapping import episode_count, map_subject, work_facts
 
 PROVIDER = "bangumi"
 SUBJECT_NAMESPACE = "subject"
 RESOURCE_TYPE = "subject"
 MAPPER = "bangumi.subject"
-MAPPER_VERSION = "bangumi-subject-v5"
+MAPPER_VERSION = "bangumi-subject-v6"
 SCHEMA_VERSION = "bangumi-api-v0"
 
 
 def fact_pointer(slug: str, mapped: dict[str, Any], data: dict[str, Any]) -> str:
     if slug == "episode-count":
-        return "/total_episodes" if mapped["total_episodes"] else "/eps"
+        return episode_count(mapped)[1]
     if slug == "series" and not isinstance(data.get("series"), bool):
         return ""
     return {
@@ -42,6 +43,7 @@ async def project_subject(
     data: dict[str, Any],
     *,
     mapper_version: str = MAPPER_VERSION,
+    observed_at: datetime | None = None,
 ) -> Any:
     mapped = map_subject(data)
     observation_id = await ingestion.record_observation(
@@ -52,6 +54,7 @@ async def project_subject(
         normalized_data={"_projection_hash": ingestion.normalized_hash(mapped)},
         schema_name="index.work",
         schema_version="1",
+        observed_at=observed_at,
     )
     entity = await entities.map_work(
         session,
@@ -100,7 +103,7 @@ async def project_subject(
         await profiles.upsert_anime_profile(
             session,
             work_entity_id=entity.work_id,
-            episode_count=mapped["total_episodes"] or mapped["eps"] or None,
+            episode_count=episode_count(mapped)[0],
             premiered_on=mapped["date"],
             replace_episode_count=True,
         )

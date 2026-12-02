@@ -45,6 +45,8 @@ def classify_failure(
     message = f"{type(error).__name__}: {error}"[:4000]
     if getattr(error, "is_not_found", False):
         return WorkFailure("skipped", "not_found", message, None)
+    if getattr(error, "error_code", None) == "record_redirected":
+        return WorkFailure("skipped", "record_redirected", message, None)
     retry_at = None
     status = "failed"
     if getattr(error, "retryable", False) and attempt < max(1, max_attempts):

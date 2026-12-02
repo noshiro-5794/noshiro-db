@@ -17,7 +17,8 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.db import fetch
-from api.integrations.providers.errors import ProviderError
+from api.integrations.providers.errors import ProviderError, ProviderRecordRedirected
+from api.worker import subject_redirects
 from api.worker.source_fetches import SessionScope, fetch_archived
 from api.worker.subject_import import import_subject
 
@@ -94,6 +95,7 @@ async def refresh(
         "refreshed": 0,
         "promoted": 0,
         "missing": 0,
+        "redirected": 0,
         "skipped": 0,
         "failed": 0,
     }
@@ -105,6 +107,10 @@ async def refresh(
             continue
         try:
             data = await fetch_archived(scope, client.fetch_subject, external_id)
+        except ProviderRecordRedirected as redirect:
+            target = await subject_redirects.apply(session, redirect)
+            result["redirected" if target is not None else "failed"] += 1
+            continue
         except ProviderError as error:
             if error.is_not_found:
                 # A direct 404 is authoritative: the subject is gone.

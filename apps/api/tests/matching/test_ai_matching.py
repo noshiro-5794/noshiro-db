@@ -10,6 +10,55 @@ from pydantic import ValidationError
 from api.contexts.matching import service
 from api.contexts.matching.domain import MatchProposal, bind_allowed, structured_sides
 from api.shared.ai import AIError
+from scripts.audit_matching_policy import SourceLabels, select_holdout, select_related_challenges
+
+
+async def empty_attributes(_session, identifiers):
+    return {identifier: {} for identifier in identifiers}
+
+
+def test_holdout_selects_independently_labeled_pairs_once():
+    a, b, c, d, e, f, g = [UUID(int=value) for value in range(1, 8)]
+    labels = SourceLabels(
+        [
+            SimpleNamespace(lhs=a, rhs=b),
+            SimpleNamespace(lhs=b, rhs=c),
+            SimpleNamespace(lhs=e, rhs=f),
+        ],
+        [SimpleNamespace(lhs=c, rhs=d), SimpleNamespace(lhs=e, rhs=f)],
+    )
+    candidates = [
+        SimpleNamespace(left_entity_id=lhs, right_entity_id=rhs)
+        for lhs, rhs in [(a, b), (b, c), (a, d), (b, d), (e, f), (f, g), (d, g)]
+    ]
+    inventory, cases = select_holdout(candidates, labels, max_per_label=4)
+    assert inventory == {"same": 1, "distinct": 1, "conflicting_label": 2, "unlabelled": 1}
+    assert cases == [("same", candidates[0]), ("distinct", candidates[2])]
+    assert select_holdout(candidates, labels, max_per_label=4) == (inventory, cases)
+    unseen, cases = select_holdout(
+        candidates, labels, max_per_label=4, previously_evaluated={labels.pair(b, c)}
+    )
+    assert unseen["previously_evaluated"] == 1
+    assert "same" not in unseen
+    assert cases == [("distinct", candidates[2])]
+
+
+def test_related_challenges_expand_source_members_and_keep_the_best_unseen_pair():
+    a, b, c, d, e = [UUID(int=value) for value in range(1, 6)]
+    labels = SourceLabels(
+        [SimpleNamespace(lhs=a, rhs=b)],
+        [SimpleNamespace(lhs=b, rhs=c), SimpleNamespace(lhs=b, rhs=d)],
+    )
+    assert labels.distinct_source_pairs() == [(a, c), (b, c), (a, d), (b, d)]
+    candidates = [
+        SimpleNamespace(left_entity_id=lhs, right_entity_id=rhs)
+        for lhs, rhs in [(b, c), (a, c), (a, d), (b, e), (a, b)]
+    ]
+    inventory, selected = select_related_challenges(
+        candidates, labels, previously_evaluated={labels.pair(a, d)}, limit=5
+    )
+    assert inventory == 1
+    assert selected == [candidates[0]]
 
 
 @pytest.mark.parametrize("confidence", [True, False, "NaN", "Infinity", -0.1, 1.1, None])
@@ -89,7 +138,7 @@ async def test_shadow_policy_preserves_candidate_and_pending_proposal(monkeypatc
     monkeypatch.setattr(service.resolution, "decide", decide)
     await service.apply_policy(
         object(),
-        SimpleNamespace(status="pending"),
+        SimpleNamespace(status="pending", policy_version="title-similarity-v2"),
         SimpleNamespace(is_enabled=True, shadow_mode=True),
         MatchProposal(decision="bind", confidence=1, reason="same"),
         "proposal",
@@ -100,16 +149,36 @@ async def test_shadow_policy_preserves_candidate_and_pending_proposal(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_failed_model_run_is_recorded_after_candidate_transaction_rolls_back(monkeypatch):
+async def test_backfill_shadow_review_cannot_apply_its_proposal(monkeypatch):
+    policy = AsyncMock()
+    apply = AsyncMock()
+    query = AsyncMock(return_value=[SimpleNamespace(id=UUID(int=9))])
+    monkeypatch.setattr(service, "policy_for", policy)
+    monkeypatch.setattr(service, "apply_policy", apply)
+    monkeypatch.setattr(service, "fetch", query)
+
+    result = await service.save_proposal(
+        object(),
+        SimpleNamespace(id=UUID(int=1), policy_version="title-similarity-v2"),
+        UUID(int=2),
+        MatchProposal(decision="bind", confidence=1, reason="Same work"),
+        3,
+        shadow_only=True,
+    )
+    assert result == str(UUID(int=9))
+    policy.assert_not_awaited()
+    apply.assert_not_awaited()
+    assert query.await_args.args[2]["reason"] == "Shadow review of catalogue backfill."
+
+
+@pytest.mark.asyncio
+async def test_failed_model_run_is_recorded_after_claim_is_committed(monkeypatch):
     events = []
 
     @asynccontextmanager
     async def scope():
-        try:
-            yield object()
-        except Exception:
-            events.append("rollback")
-            raise
+        yield object()
+        events.append("claim committed")
 
     candidate = SimpleNamespace(
         id=UUID(int=1),
@@ -119,25 +188,35 @@ async def test_failed_model_run_is_recorded_after_candidate_transaction_rolls_ba
         runner_up_margin=Decimal("0.1"),
         hard_conflicts=[],
         policy_version="title-similarity-v2",
+        status="pending",
     )
     monkeypatch.setattr(service, "session_scope", scope)
-    monkeypatch.setattr(service, "fetch", AsyncMock(side_effect=[[candidate], []]))
-    monkeypatch.setattr(service, "policy_for", AsyncMock(return_value=object()))
-    monkeypatch.setattr(service, "start_run", AsyncMock(return_value=UUID(int=4)))
+    monkeypatch.setattr(service, "current_work_attributes", empty_attributes)
     monkeypatch.setattr(
-        service, "complete_json", AsyncMock(side_effect=AIError("unpaid", status_code=402))
+        service,
+        "fetch",
+        AsyncMock(side_effect=[[candidate], [SimpleNamespace(permitted=True)], [], []]),
     )
+    monkeypatch.setattr(service, "policy_for", AsyncMock(return_value=object()))
+    monkeypatch.setattr(service, "create_run", AsyncMock(return_value=UUID(int=4)))
+    monkeypatch.setattr(service, "provider_available", AsyncMock(return_value=True))
 
-    async def failed(run_id, error):
-        assert events == ["rollback"]
+    async def complete(**kwargs):
+        assert events == ["claim committed"]
+        raise AIError("unpaid", status_code=402)
+
+    async def failed(run_id, error, *, usage):
+        assert events == ["claim committed"]
         assert run_id == UUID(int=4)
         assert error.status_code == 402
+        assert not usage
         events.append("failure recorded")
 
+    monkeypatch.setattr(service, "complete_json", complete)
     monkeypatch.setattr(service, "fail_run", failed)
     with pytest.raises(AIError):
         await service.evaluate(str(candidate.id))
-    assert events == ["rollback", "failure recorded"]
+    assert events == ["claim committed", "failure recorded"]
 
 
 @pytest.mark.asyncio
@@ -187,7 +266,48 @@ async def test_pending_recovery_respects_provider_cooldown(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_success_persists_validated_output_usage_and_applies_policy(monkeypatch):
+async def test_repeated_delivery_reuses_successful_proposal_without_model_call(monkeypatch):
+    @asynccontextmanager
+    async def scope():
+        yield object()
+
+    candidate_id = UUID(int=1)
+    proposal_id = UUID(int=2)
+    model = AsyncMock()
+    monkeypatch.setattr(service, "session_scope", scope)
+    monkeypatch.setattr(service, "current_work_attributes", empty_attributes)
+    monkeypatch.setattr(
+        service,
+        "fetch",
+        AsyncMock(
+            side_effect=[
+                [
+                    SimpleNamespace(
+                        id=candidate_id,
+                        status="pending",
+                        left_entity_id=UUID(int=3),
+                        right_entity_id=UUID(int=4),
+                        score=Decimal("0.9"),
+                        runner_up_margin=Decimal("0.1"),
+                        hard_conflicts=[],
+                    )
+                ],
+                [SimpleNamespace(permitted=True)],
+                [],
+                [SimpleNamespace(proposal_id=proposal_id)],
+            ]
+        ),
+    )
+    monkeypatch.setattr(service, "complete_json", model)
+    assert await service.evaluate(str(candidate_id)) == str(proposal_id)
+    model.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("evidence_changed", [False, True])
+async def test_success_persists_usage_and_applies_only_current_evidence(
+    monkeypatch, evidence_changed
+):
     @asynccontextmanager
     async def scope():
         yield object()
@@ -200,12 +320,31 @@ async def test_success_persists_validated_output_usage_and_applies_policy(monkey
         runner_up_margin=Decimal("0.1"),
         hard_conflicts=[],
         policy_version="title-similarity-v2",
+        status="pending",
     )
-    query = AsyncMock(side_effect=[[candidate], [], [], [SimpleNamespace(id=UUID(int=5))]])
+    current = SimpleNamespace(**vars(candidate))
+    if evidence_changed:
+        current.score = Decimal("0.8")
+    query = AsyncMock(
+        side_effect=[
+            [candidate],
+            [SimpleNamespace(permitted=True)],
+            [],
+            [],
+            [current],
+            [],
+            [SimpleNamespace(permitted=True)],
+            [SimpleNamespace(id=UUID(int=5))],
+        ]
+    )
     monkeypatch.setattr(service, "session_scope", scope)
+    monkeypatch.setattr(service, "current_work_attributes", empty_attributes)
     monkeypatch.setattr(service, "fetch", query)
     monkeypatch.setattr(service, "policy_for", AsyncMock(return_value=object()))
-    monkeypatch.setattr(service, "start_run", AsyncMock(return_value=UUID(int=4)))
+    monkeypatch.setattr(service, "create_run", AsyncMock(return_value=UUID(int=4)))
+    monkeypatch.setattr(service, "provider_available", AsyncMock(return_value=True))
+    store = AsyncMock()
+    monkeypatch.setattr(service, "store_result", store)
     monkeypatch.setattr(
         service,
         "complete_json",
@@ -220,10 +359,13 @@ async def test_success_persists_validated_output_usage_and_applies_policy(monkey
     failed = AsyncMock()
     monkeypatch.setattr(service, "apply_policy", apply)
     monkeypatch.setattr(service, "fail_run", failed)
-    assert await service.evaluate(str(candidate.id)) == str(UUID(int=5))
-    run_update = query.await_args_list[2].args[2]
-    assert run_update["input"] == 10
-    assert run_update["output_tokens"] == 5
-    apply.assert_awaited_once()
-    assert apply.await_args.args[3].reason == "insufficient evidence"
+    assert await service.evaluate(str(candidate.id)) == (
+        None if evidence_changed else str(UUID(int=5))
+    )
+    assert store.await_args.args[3] == {"prompt_tokens": 10, "completion_tokens": 5}
+    if evidence_changed:
+        apply.assert_not_awaited()
+    else:
+        apply.assert_awaited_once()
+        assert apply.await_args.args[3].reason == "insufficient evidence"
     failed.assert_not_awaited()

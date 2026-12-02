@@ -168,3 +168,37 @@ async def record_error(session: AsyncSession, name: str, identifier: int) -> Non
         "SET retry_count=sync_error.retry_count+1,last_occurred_at=now() RETURNING id",
         {"name": name, "id": identifier},
     )
+
+
+async def due_errors(session: AsyncSession, window: Window, *, limit: int) -> list[int]:
+    rows = await fetch(
+        session,
+        """
+        SELECT error.entity_id FROM sync_error error
+        WHERE error.task_name=:task AND error.entity_id<:start
+          AND last_occurred_at<=clock_timestamp()-make_interval(
+              secs=>LEAST(86400.0,300.0*power(2,LEAST(retry_count,9))))
+          AND (NOT :requires_subject OR EXISTS (
+              SELECT 1 FROM provider p JOIN provider_namespace n ON n.provider_id=p.id
+              JOIN provider_record r ON r.namespace_id=n.id AND r.status='active'
+              JOIN entity_representation rep ON rep.provider_record_id=r.id AND rep.is_active
+              WHERE p.slug='bangumi' AND n.slug='subject' AND r.external_id=error.entity_id::text
+          ))
+        ORDER BY last_occurred_at,entity_id LIMIT :limit
+        """,
+        {
+            "task": window.config.name,
+            "start": window.start,
+            "requires_subject": window.config.requires_subject,
+            "limit": limit,
+        },
+    )
+    return [row.entity_id for row in rows]
+
+
+async def clear_error(session: AsyncSession, name: str, identifier: int) -> None:
+    await fetch(
+        session,
+        "DELETE FROM sync_error WHERE task_name=:task AND entity_id=:id RETURNING id",
+        {"task": name, "id": identifier},
+    )

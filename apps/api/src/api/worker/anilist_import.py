@@ -50,13 +50,15 @@ def as_int(value: Any) -> int | None:
     return None
 
 
-def _fuzzy_date(block: Any) -> str | None:
+def _fuzzy_date(block: Any, *, exact: bool = False) -> str | None:
     if not isinstance(block, dict):
         return None
     year, month, day = block.get("year"), block.get("month"), block.get("day")
     if not isinstance(year, int) or not isinstance(month, int):
         return None
-    if not isinstance(day, int):
+    if not isinstance(day, int) or isinstance(day, bool):
+        if exact:
+            return None
         day = 1
     try:
         return datetime(year, month, day, tzinfo=UTC).date().isoformat()
@@ -137,8 +139,8 @@ def fact_candidates(media: dict[str, Any]) -> dict[str, tuple[Any, str]]:
         "episode-count": as_int(media.get("episodes")),
         "duration-minutes": as_int(media.get("duration")),
         "anilist-source": media.get("source"),
-        "release-date": _fuzzy_date(media.get("startDate")),
-        "end-date": _fuzzy_date(media.get("endDate")),
+        "release-date": _fuzzy_date(media.get("startDate"), exact=True),
+        "end-date": _fuzzy_date(media.get("endDate"), exact=True),
         "anilist-id-mal": as_int(media.get("idMal")),
     }
     result = {}

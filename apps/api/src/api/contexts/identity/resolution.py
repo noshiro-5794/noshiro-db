@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api.db import fetch
 
 MAX_REDIRECT_DEPTH = 32
+SOURCE_REDIRECT_METHOD = "source_redirect"
 
 
 @dataclass(frozen=True, slots=True)

@@ -34,9 +34,12 @@ class SourceOrigin:
 class SourceObject(dict[str, Any]):
     """A parsed provider object associated with its capture location."""
 
-    def __init__(self, value: dict[str, Any], origin: SourceOrigin) -> None:
+    def __init__(
+        self, value: dict[str, Any], origin: SourceOrigin, *, related: tuple[SourceOrigin, ...] = ()
+    ) -> None:
         super().__init__(value)
         self.origin = origin
+        self.related = related
 
 
 class SourceArray(list[Any]):
@@ -86,6 +89,8 @@ def origins(value: Any) -> tuple[SourceOrigin, ...]:
     def visit(item: Any) -> None:
         if isinstance(item, SourceObject):
             result.setdefault(item.origin.fetch_id, item.origin)
+            for source in item.related:
+                result.setdefault(source.fetch_id, source)
         elif isinstance(item, SourceArray):
             for source in item.origins:
                 result.setdefault(source.fetch_id, source)
@@ -106,7 +111,7 @@ REPLAY_FETCH_ID = "noshiro.source_fetch_id"
 def request_hash(request: httpx.Request) -> str:
     """Identify a catalogue request without storing query strings or request bodies."""
     return sha256(
-        b"\0".join((request.method.encode(), request.url.raw_path, request.content))
+        b"\0".join((request.method.encode(), request.url.raw_path, request.read()))
     ).hexdigest()
 
 
@@ -116,16 +121,18 @@ def decode_response(provider: str, response: httpx.Response) -> Any:
     receive = _receiver.get()
     if receive is None:
         return response.json()
+    # Replay starts with the request the provider client originally made.
+    request = response.history[0].request if response.history else response.request
     capture = SourceResponse(
         id=uuid4(),
         provider=provider.lower(),
-        endpoint=response.request.url.path,
-        method=response.request.method,
+        endpoint=request.url.path,
+        method=request.method,
         status_code=response.status_code,
         content_type=response.headers.get("content-type", ""),
         fetched_at=datetime.now(UTC),
         body=response.content,
-        request_hash=request_hash(response.request),
+        request_hash=request_hash(request),
     )
     retained = receive(capture)
     data = response.json()

@@ -12,7 +12,14 @@ from api.shared.timestamps import isoformat
 from api.shared.title_language import title_language
 
 from . import published
-from .provenance import PROVENANCE, PROVENANCE_JOINS, current_rows, row_provenance, visible
+from .provenance import (
+    PROVENANCE,
+    PROVENANCE_JOINS,
+    SYNOPSIS_SOURCE,
+    current_rows,
+    row_provenance,
+    visible,
+)
 from .summary import entity_summary
 from .work_fields import DETAILED_WORK_TYPES, render
 
@@ -62,7 +69,7 @@ async def _descriptions(
             " description.safety",
             record="description.provider_record_id",
         )
-        + " ORDER BY description.id",
+        + f" AND {SYNOPSIS_SOURCE} ORDER BY description.id",
         {"ids": cluster_ids},
     )
     return [
@@ -327,6 +334,11 @@ async def entity_detail(
         **summary,
         "names": names,
         "original_title": original_title(names) if is_work else None,
+        "collection_available": is_work
+        and content_allowed
+        and await published.collection_available(
+            session, entity_id=root, members=cluster_ids, publication=publication
+        ),
         "display_fields": await render(
             session,
             cluster_ids,

@@ -7,13 +7,10 @@ from api.worker.tasks import matching as matching_tasks
 
 
 @pytest.mark.asyncio
-async def test_three_legs_publish_only_after_database_commit(monkeypatch):
-    events = []
-
+async def test_three_legs_discover_candidates_without_dispatching_model_calls(monkeypatch):
     @asynccontextmanager
     async def scope():
         yield object()
-        events.append("committed")
 
     leg = {
         "window": 1,
@@ -35,17 +32,9 @@ async def test_three_legs_publish_only_after_database_commit(monkeypatch):
     monkeypatch.setattr(matching_tasks, "session_scope", scope)
     monkeypatch.setattr(matching_tasks, "ProviderCandidateService", Mock(return_value=service))
 
-    def publish(task, kwargs, *, queue):
-        assert events == ["committed"]
-        assert task == matching_tasks.EVALUATE_TASK
-        assert kwargs == {"candidate_id": "candidate"}
-        assert queue == "ai"
-        return "task-id"
-
-    monkeypatch.setattr(matching_tasks, "publish", publish)
     result = await matching_tasks.sweep(30)
     assert result["candidates_created"] == 3
-    assert result["ai_evaluations_dispatched"] == 3
+    assert result["ai_evaluations_dispatched"] == 0
     service.generate_anime_candidates.assert_awaited_once_with(limit=10)
     service.generate_mal_bangumi_candidates.assert_awaited_once_with(limit=10)
     service.generate_galgame_candidates.assert_awaited_once_with(limit=10)

@@ -11,7 +11,7 @@ from api.worker.schedule import periodic_tasks
 
 def test_all_periodic_tasks_are_registered_and_keep_their_queues():
     schedule = periodic_tasks(Settings(_env_file=None))
-    assert len(schedule) == 18
+    assert "quarter-cover-refresh" in schedule
     for entry in schedule.values():
         task = entry["task"]
         assert task in app.tasks

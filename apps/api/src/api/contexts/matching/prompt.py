@@ -1,6 +1,6 @@
 """Versioned work identity adjudication prompt."""
 
-PROMPT_VERSION = "entity-match-v2"
+PROMPT_VERSION = "entity-match-v4"
 SYSTEM_PROMPT = (
     "Decide whether two knowledge-base works from different providers are the same "
     "real work. The payload gives you left_work and right_work - each with the names "

@@ -58,7 +58,8 @@ async def _media(
         current_rows(
             table="entity_media",
             alias="link",
-            columns="asset.id AS asset_id, asset.url, link.purpose,"
+            columns="asset.id AS asset_id, coalesce(asset.cached_url, asset.url) AS url,"
+            " link.purpose,"
             " asset.safety, asset.spoiler_level,"
             " (asset.id = CAST(:preferred_cover AS uuid)"
             " AND link.purpose IN ('poster', 'cover')"

@@ -8,10 +8,20 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.config import settings
 from api.contexts.identity.work_families import are_bindable
 from api.contexts.index import resolution
-from api.contexts.matching.service import finish_proposal
+from api.contexts.matching.distinct_works import explicitly_distinct
+from api.contexts.matching.prompt import PROMPT_VERSION
+from api.contexts.matching.service import (
+    USE_CASE,
+    automatic_policy_ready,
+    finish_proposal,
+    matching_input,
+    sources_allow_ai,
+)
 from api.db import fetch
+from api.shared.inference import payload_hash
 
 TASK = "match_apply_rotation"
 SHARD = "pending"
@@ -22,10 +32,14 @@ PENDING = """
     JOIN ai_run r ON r.id = p.run_id
     JOIN entity l ON l.id = c.left_entity_id JOIN entity rt ON rt.id = c.right_entity_id
     WHERE p.status = 'pending' AND c.status = 'pending' AND r.status = 'succeeded'
+      AND p.created_at >= c.updated_at
 """
 COLUMNS = """
-    p.id AS proposal_id, p.payload, p.confidence, c.id AS candidate_id, c.score,
-    c.left_entity_id, c.right_entity_id, c.hard_conflicts,
+    p.id AS proposal_id, p.payload, p.confidence, c.id, c.id AS candidate_id, c.score,
+    c.left_entity_id, c.right_entity_id, c.hard_conflicts, c.runner_up_margin,
+    c.policy_version, r.prompt_version, r.model, r.input_hash, c.updated_at AS candidate_updated_at,
+    (SELECT count(DISTINCT e.evidence_type) FROM match_evidence e
+     WHERE e.candidate_id=c.id) AS evidence_types,
     l.kind AS left_kind, rt.kind AS right_kind
 """
 
@@ -82,15 +96,37 @@ async def gate_reasons(session: AsyncSession, proposal: Any) -> list[str]:
     )
     if rows:
         reasons.append("conflicting_user_library")
+    if not reasons and await explicitly_distinct(session, left=left, right=right):
+        reasons.append("explicit_distinct_work_relationship")
     return reasons
+
+
+async def has_current_evidence(session: AsyncSession, proposal: Any, candidate: Any) -> bool:
+    if (
+        proposal.prompt_version != PROMPT_VERSION
+        or proposal.model != settings.ai_model
+        or not await sources_allow_ai(session, candidate)
+    ):
+        return False
+    payload, _ = await matching_input(session, candidate)
+    return not payload["hard_conflicts"] and payload_hash(payload) == proposal.input_hash
 
 
 async def decide(session: AsyncSession, proposal: Any, eligible: bool) -> str:
     candidates = await fetch(
         session,
-        "SELECT status FROM match_candidate WHERE id = :id FOR UPDATE",
-        {"id": proposal.candidate_id},
+        """
+        SELECT c.*,p.status AS proposal_status
+        FROM match_candidate c JOIN ai_proposal p ON p.match_candidate_id=c.id
+        WHERE c.id=:id AND p.id=:proposal FOR UPDATE OF c
+        """,
+        {"id": proposal.candidate_id, "proposal": proposal.proposal_id},
     )
+    if candidates and (
+        candidates[0].proposal_status != "pending"
+        or candidates[0].updated_at != proposal.candidate_updated_at
+    ):
+        return "already_decided"
     if not candidates or candidates[0].status != "pending":
         await finish_proposal(
             session,
@@ -114,6 +150,11 @@ async def decide(session: AsyncSession, proposal: Any, eligible: bool) -> str:
         )
         return "already_bound"
     if eligible:
+        if not await has_current_evidence(session, proposal, candidates[0]):
+            await finish_proposal(
+                session, proposal.proposal_id, "abstained", "The model input is no longer current."
+            )
+            return "stale_evidence"
         reason = (
             f"Admin conservative batch: AI bind at {proposal.confidence} "
             f"confidence on candidate score {proposal.score}."
@@ -152,8 +193,23 @@ async def decide(session: AsyncSession, proposal: Any, eligible: bool) -> str:
 
 
 async def apply_proposals(
-    session: AsyncSession, *, limit: int = 200, apply: bool = False, abstain_ineligible: bool = True
+    session: AsyncSession,
+    *,
+    limit: int = 200,
+    apply: bool = False,
+    abstain_ineligible: bool = True,
+    automatic: bool = False,
 ) -> dict[str, Any]:
+    policy = None
+    if automatic:
+        policies = await fetch(
+            session, "SELECT * FROM ai_policy WHERE use_case=:use_case", {"use_case": USE_CASE}
+        )
+        if not policies or not await automatic_policy_ready(
+            session, policies[0], policies[0].policy_version
+        ):
+            return {"processed": 0, "accepted": 0, "reason": "automatic_policy_not_ready"}
+        policy = policies[0]
     if apply:
         await session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:scope, 0))"),
@@ -178,6 +234,7 @@ async def apply_proposals(
         "already_bound": 0,
         "blocked": 0,
         "deferred": 0,
+        "stale_evidence": 0,
         "errors": [],
         "rows": [],
         "cursor_before": cursor,
@@ -187,6 +244,21 @@ async def apply_proposals(
     }
     for proposal in proposals:
         reasons = await gate_reasons(session, proposal)
+        if policy is not None and (
+            proposal.policy_version != policy.policy_version
+            or proposal.prompt_version != PROMPT_VERSION
+            or proposal.score < policy.minimum_score
+            or proposal.confidence < policy.minimum_score
+            or proposal.runner_up_margin < policy.minimum_margin
+            or proposal.evidence_types < policy.minimum_evidence_types
+        ):
+            reasons.append("automatic_policy_gate")
+        if (
+            not apply
+            and not reasons
+            and not await has_current_evidence(session, proposal, proposal)
+        ):
+            reasons.append("stale_evidence")
         eligible = not reasons
         summary["processed"] += 1
         summary["would_bind"] += int(eligible)
@@ -209,8 +281,12 @@ async def apply_proposals(
         try:
             async with session.begin_nested():
                 outcome = await decide(session, proposal, eligible)
-            if outcome in {"already_bound", "blocked", "already_decided"}:
+            if outcome in {"already_bound", "blocked", "already_decided", "stale_evidence"}:
                 summary[outcome] = summary.get(outcome, 0) + 1
+                if outcome == "stale_evidence":
+                    summary["would_bind"] -= 1
+                    summary["rows"][-1]["eligible"] = False
+                    reasons.append(outcome)
             else:
                 summary["accepted" if eligible else "abstained"] += 1
         except Exception as error:

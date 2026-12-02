@@ -152,8 +152,12 @@ async def ensure_record(
                 :raw_state, NULL, clock_timestamp(), clock_timestamp(), now(), now())
         ON CONFLICT (namespace_id, external_id) DO UPDATE
         SET canonical_url = CASE WHEN EXCLUDED.canonical_url = ''
+                                      OR provider_record.status = 'redirected'
                                  THEN provider_record.canonical_url ELSE EXCLUDED.canonical_url END,
-            status = 'active', origin = EXCLUDED.origin,
+            status = CASE WHEN provider_record.status = 'redirected'
+                          THEN provider_record.status ELSE 'active' END,
+            origin = CASE WHEN provider_record.status = 'redirected'
+                          THEN provider_record.origin ELSE EXCLUDED.origin END,
             last_seen_at = clock_timestamp(), updated_at = now()
         RETURNING id
         """,
@@ -262,6 +266,8 @@ async def record_payload(
     )
     if not rows:
         raise RecordConflict(f"Record {namespace_slug}:{external_id} could not be persisted.")
+    if rows[0].status == "redirected":
+        raise RecordConflict(f"Record {namespace_slug}:{external_id} has a canonical redirect.")
     record_id = rows[0].id
     digest = payload_hash(payload)
     changed = rows[0].payload_hash != digest

@@ -53,6 +53,27 @@ def test_rate_limited_is_retried_and_can_succeed() -> None:
     assert slept == [5.0]
 
 
+@pytest.mark.parametrize("http_status", [200, 429])
+def test_rate_limit_hint_is_returned_without_an_early_retry(http_status) -> None:
+    requests = []
+    slept = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(
+            http_status,
+            headers={"Retry-After": "120"},
+            json={"data": None, "errors": [{"message": "Too many requests", "status": 429}]},
+        )
+
+    with pytest.raises(ProviderError) as caught:
+        anilist(handler, slept).fetch_media(1)
+    assert caught.value.status_code == 429
+    assert caught.value.retry_after == 120
+    assert len(requests) == 1
+    assert not slept
+
+
 def test_a_maintenance_message_is_not_retried() -> None:
     client = anilist(
         lambda request: httpx.Response(
@@ -175,6 +196,89 @@ def test_empty_nonterminal_character_page_fails_instead_of_looping():
     finally:
         client.close()
     assert len(calls) == 2
+
+
+def test_quarter_fetch_combines_pages_without_losing_shorter_connections():
+    import json
+
+    bodies = []
+    pages = (
+        {"characters": (1, True), "staff": (1, True), "airingSchedule": (1, True)},
+        {"characters": (2, False), "staff": (2, True), "airingSchedule": (2, False)},
+        {"staff": (3, False)},
+    )
+
+    def handler(request):
+        page = pages[len(bodies)]
+        body = json.loads(request.content)
+        bodies.append(body)
+        media = {"id": 1}
+        for key, (number, has_next) in page.items():
+            assert f"{key}(" in body["query"]
+            items_key = "nodes" if key == "airingSchedule" else "edges"
+            media[key] = {"pageInfo": {"hasNextPage": has_next}, items_key: [{"id": number}]}
+        return httpx.Response(200, json={"data": {"Media": media}})
+
+    client = anilist(handler)
+    try:
+        media = client.fetch_media(1, combine_connections=True)
+    finally:
+        client.close()
+    assert [body["variables"] for body in bodies] == [
+        {"id": 1},
+        {"id": 1, "page": 2},
+        {"id": 1, "page": 3},
+    ]
+    assert "characters(" not in bodies[-1]["query"]
+    assert "airingSchedule(" not in bodies[-1]["query"]
+    assert [edge["id"] for edge in media["characters"]["edges"]] == [1, 2]
+    assert [edge["id"] for edge in media["staff"]["edges"]] == [1, 2, 3]
+    assert [node["id"] for node in media["airingSchedule"]["nodes"]] == [1, 2]
+
+
+def test_quarter_fetch_reuses_only_current_people_and_refreshes_airing_pages():
+    import json
+
+    requests = []
+
+    def page(identifiers, more, field="edges"):
+        return {field: [{"id": value} for value in identifiers], "pageInfo": {"hasNextPage": more}}
+
+    saved = {
+        "id": 1,
+        "updatedAt": 42,
+        "characters": page([1, 2], False),
+        "staff": page([3, 4], False),
+        "airingSchedule": page([7, 8], False, field="nodes"),
+    }
+
+    def handler(request):
+        query = json.loads(request.content)["query"]
+        requests.append(query)
+        media = {"id": 1, "updatedAt": 42}
+        if len(requests) == 1:
+            media.update(
+                description="Fresh metadata",
+                characters=page([1], True),
+                staff=page([5], True),
+                airingSchedule=page([7], True, field="nodes"),
+            )
+        else:
+            assert "characters(" not in query
+            assert "staff(" in query and "airingSchedule(" in query
+            media.update(staff=page([6], False), airingSchedule=page([9], False, field="nodes"))
+        return httpx.Response(200, json={"data": {"Media": media}})
+
+    client = anilist(handler)
+    try:
+        actual = client.fetch_media(1, combine_connections=True, prior=saved)
+    finally:
+        client.close()
+    assert len(requests) == 2
+    assert actual["characters"] == saved["characters"]
+    assert actual["staff"] == page([5, 6], False)
+    assert actual["airingSchedule"] == page([7, 9], False, field="nodes")
+    assert actual["description"] == "Fresh metadata"
 
 
 @pytest.mark.parametrize("mode", ["airing", "season"])

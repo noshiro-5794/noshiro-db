@@ -18,6 +18,19 @@ from api.worker.subject_import import import_subject
 
 
 @dataclass(frozen=True, slots=True)
+class AiringBatch:
+    subject: dict[str, Any]
+    episodes: list[Any]
+    episodes_complete: bool
+
+
+@dataclass(frozen=True, slots=True)
+class EpisodeBatch:
+    items: list[Any]
+    complete: bool
+
+
+@dataclass(frozen=True, slots=True)
 class SubjectBatch:
     subject: dict[str, Any]
     episodes: list[Any]
@@ -29,14 +42,24 @@ class SubjectBatch:
     episodes_complete: bool | None = None
 
 
-async def fetch_batch(
+async def fetch_airing_batch(
     client: BangumiClient,
     subject_id: int,
     *,
     progress: Callable[[str, int | None], Awaitable[None]],
-) -> SubjectBatch:
+) -> AiringBatch:
     subject = await asyncio.to_thread(client.fetch_subject, subject_id)
     await progress(f"Fetched subject {subject_id}", None)
+    episodes = await fetch_episodes(client, subject_id, progress=progress)
+    return AiringBatch(subject, episodes.items, episodes.complete)
+
+
+async def fetch_episodes(
+    client: BangumiClient,
+    subject_id: int,
+    *,
+    progress: Callable[[str, int | None], Awaitable[None]],
+) -> EpisodeBatch:
     pages = []
     offset = 0
     expected = 0
@@ -52,6 +75,16 @@ async def fetch_batch(
             break
         offset += 100
     episodes = SourceArray([item for page in pages for item in page], origins(pages))
+    return EpisodeBatch(episodes, len(episodes) >= expected)
+
+
+async def fetch_batch(
+    client: BangumiClient,
+    subject_id: int,
+    *,
+    progress: Callable[[str, int | None], Awaitable[None]],
+) -> SubjectBatch:
+    airing = await fetch_airing_batch(client, subject_id, progress=progress)
     subjects = await asyncio.to_thread(client.fetch_subject_subjects, subject_id)
     staff = await asyncio.to_thread(client.fetch_subject_persons, subject_id)
     characters = await asyncio.to_thread(client.fetch_subject_characters, subject_id)
@@ -69,25 +102,32 @@ async def fetch_batch(
         people_details[identifier] = await asyncio.to_thread(client.fetch_person, int(identifier))
         await progress(f"Fetched staff {identifier}", total)
     return SubjectBatch(
-        subject,
-        episodes,
+        airing.subject,
+        airing.episodes,
         subjects,
         staff,
         characters,
         people_details,
         character_details,
-        len(episodes) >= expected,
+        airing.episodes_complete,
     )
+
+
+async def project_airing(
+    session: AsyncSession, subject_id: int, batch: AiringBatch | SubjectBatch
+) -> Any:
+    work_id = await import_subject(session, batch.subject)
+    await import_episodes(
+        session, work_id, str(subject_id), batch.episodes, complete=batch.episodes_complete
+    )
+    return work_id
 
 
 async def project_batch(
     session: AsyncSession, subject_id: int, batch: SubjectBatch
 ) -> dict[str, Any]:
     async with session.begin_nested():
-        work_id = await import_subject(session, batch.subject)
-        await import_episodes(
-            session, work_id, str(subject_id), batch.episodes, complete=batch.episodes_complete
-        )
+        work_id = await project_airing(session, subject_id, batch)
         identifiers: RelatedIds = await import_relations(
             session,
             work_id,

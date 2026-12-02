@@ -80,6 +80,7 @@ function isEntitySummary(value: unknown): value is EntitySummary & Record<string
 function isEntityDetail(value: unknown): value is EntityDetail {
   return (
     isEntitySummary(value) &&
+    (value['collection_available'] === undefined || typeof value['collection_available'] === 'boolean') &&
     Array.isArray(value['names']) &&
     Array.isArray(value['descriptions']) &&
     (value['original_title'] == null ||
@@ -177,6 +178,7 @@ function buildSubjectDetail(value: EntityDetail): SubjectDetail {
 
   return {
     ...summary,
+    collection_available: value.collection_available ?? false,
     names: value.names,
     ...(value.original_title
       ? { original_title: value.original_title, title_original: value.original_title.text }

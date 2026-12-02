@@ -219,11 +219,11 @@ async def resume_failed(session: AsyncSession, campaign_id: UUID) -> Any:
     )
     parameters = row.parameters or {}
     discovery = parameters.get("discovery") or {}
-    following = (
-        "discovering"
-        if "discovery" not in parameters or discovery.get("next_cursor")
-        else "fetching"
-    )
+    following = "fetching"
+    if not parameters.get("airing_refresh") and (
+        "discovery" not in parameters or discovery.get("next_cursor")
+    ):
+        following = "discovering"
     await fetch(
         session,
         """

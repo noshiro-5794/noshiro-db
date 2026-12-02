@@ -120,6 +120,39 @@ async def test_repeated_errors_persist_failure_ledger_and_job_failure(
 
 
 @pytest.mark.asyncio
+async def test_daily_window_recovers_an_old_failure_without_rewinding_cursor(
+    incremental_runtime,
+):
+    session, client = incremental_runtime
+
+    def recover(identifier):
+        if identifier == 1 and client.fetch_subject.call_count == 1:
+            raise ProviderError("Temporary source failure", status_code=503)
+        return {"id": identifier, "type": 2, "name": f"Anime {identifier}"}
+
+    client.fetch_subject.side_effect = recover
+    first = await incremental_tasks.execute(
+        task_name="incremental_subject", batch_size=2, job_id=None, owner="first"
+    )
+    assert first["failed_count"] == 1 and "recovery" not in first
+    await fetch(
+        session,
+        "UPDATE sync_error SET last_occurred_at=now()-interval '1 day' RETURNING id",
+        {},
+    )
+    await session.commit()
+
+    following = await incremental_tasks.execute(
+        task_name="incremental_subject", batch_size=1, job_id=None, owner="following"
+    )
+    assert following["start_id"] == 3 and following["processed_count"] == 1
+    assert following["recovery"] == {"recovered": 1}
+    assert (await fetch(session, "SELECT current_id FROM sync_state", {}))[0].current_id == 3
+    assert not await fetch(session, "SELECT id FROM sync_error", {})
+    assert (await fetch(session, "SELECT count(*) AS n FROM work", {}))[0].n == 3
+
+
+@pytest.mark.asyncio
 async def test_state_replacement_during_fetch_prevents_late_projection(incremental_runtime):
     session, _client = incremental_runtime
 

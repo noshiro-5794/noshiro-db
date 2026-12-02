@@ -11,6 +11,7 @@ from api.contexts.presentation import metadata_harness
 from api.contexts.synchronization import campaign_ai, campaigns, work_items
 from api.contexts.synchronization.domain import LeaseLost
 from api.db import fetch
+from api.worker.anilist_import import import_media
 from api.worker.subject_import import import_subject
 from tests.knowledge.test_normalization_transactions import (
     normalization_runtime as normalization_runtime,
@@ -136,11 +137,22 @@ async def test_cancelled_campaign_cannot_persist_post_model_claims(campaign_runt
 
 
 @pytest.mark.asyncio
-async def test_enrichment_phase_updates_item_and_campaign_counts_atomically(campaign_runtime):
+async def test_enrichment_phase_updates_item_and_campaign_counts_atomically(
+    campaign_runtime, register_provider
+):
     session, identifier, item_id, _, completion = campaign_runtime
+    await register_provider("anilist", "AniList")
+    item = (
+        await fetch(session, "SELECT result FROM sync_work_item WHERE id=:id", {"id": item_id})
+    )[0]
+    peer = await import_media(session, {"id": 123, "title": {"native": "アニメ"}})
+    await resolution.merge(
+        session, source_id=peer, target_id=item.result["entity_id"], method="rule", reason="Fixture"
+    )
     await fetch(
         session,
-        "UPDATE provider SET ai_usage_policy='allowed' WHERE slug='bangumi' RETURNING id",
+        "UPDATE provider SET ai_usage_policy='allowed' "
+        "WHERE slug IN ('anilist','bangumi') RETURNING id",
         {},
     )
     await campaigns.transition(session, identifier, "normalizing", "reconciling")

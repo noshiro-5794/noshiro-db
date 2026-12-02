@@ -80,6 +80,44 @@ async def test_invalid_json_output_is_terminal(monkeypatch, configure, body):
     assert not raised.value.retryable
 
 
+@pytest.mark.asyncio
+async def test_malformed_structured_completion_preserves_usage(monkeypatch, configure):
+    client_factory(
+        monkeypatch,
+        httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": '{"unfinished":'}}],
+                "usage": {"prompt_tokens": 102, "completion_tokens": 11},
+            },
+        ),
+    )
+    with pytest.raises(ai.AIResponseFormatError) as raised:
+        await ai.complete_json(system="system", payload={})
+    assert raised.value.usage["input_tokens"] == 102
+    assert raised.value.usage["output_tokens"] == 11
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model,expected",
+    [
+        ("deepseek-flash", {"type": "disabled"}),
+        ("deepseek-ai/DeepSeek-V4-Flash", {"type": "disabled"}),
+        ("fast-model", None),
+    ],
+)
+async def test_structured_fast_completion_disables_supported_reasoning(
+    monkeypatch, configure, model, expected
+):
+    monkeypatch.setattr(ai.settings, "ai_model", model)
+    transport = client_factory(
+        monkeypatch, httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+    )
+    assert (await ai.complete_json(system="system", payload={}, disable_reasoning=True))[0] == {}
+    assert transport.post.await_args.kwargs["json"].get("thinking") == expected
+
+
 def test_ai_tasks_register_queue_and_retry_limits():
     from api.worker.app import app
 

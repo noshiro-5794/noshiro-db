@@ -16,7 +16,7 @@ async def apply_batch(limit: int | None) -> dict[str, Any]:
     batch = limit if limit is not None else int(os.environ.get("MATCH_APPLY_BATCH_SIZE", "200"))
     async with session_scope() as session:
         return await apply_proposals(
-            session, limit=max(1, batch), apply=True, abstain_ineligible=False
+            session, limit=max(1, batch), apply=True, abstain_ineligible=False, automatic=True
         )
 
 
