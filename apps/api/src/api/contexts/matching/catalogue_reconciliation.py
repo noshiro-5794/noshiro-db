@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api.contexts.index import resolution
 from api.contexts.matching.distinct_works import explicitly_distinct
 from api.contexts.matching.linked_releases import SOURCES as LINKED_RELEASE_SOURCES
+from api.contexts.matching.linked_releases import STAFF_ROLES
 from api.contexts.matching.regular_episodes import SOURCES as REGULAR_EPISODE_SOURCES
 from api.contexts.matching.regular_episodes import coverage_parameters
 from api.contexts.matching.release_windows import SOURCES as RELEASE_WINDOW_SOURCES
@@ -25,6 +26,7 @@ REGULAR_EPISODE_POLICY = "regular-episode-signature-v1"
 RELEASE_WINDOW_POLICY = "release-window-signature-v1"
 VISUAL_NOVEL_RELEASE_POLICY = "visual-novel-release-signature-v1"
 LINKED_RELEASE_POLICY = "linked-anime-release-signature-v2"
+STAFF_RELEASE_POLICY = "anime-staff-release-signature-v1"
 REASON = (
     "Unique original title and exact date match across sources. "
     "Anime entries also have equal episode counts."
@@ -65,6 +67,11 @@ LINKED_RELEASE_REASON = (
     "AniList links directly to the MyAnimeList release. The three current records agree on "
     "the exact premiere, format and episode count. The noncompeting title is either a shared "
     "original title, a film title with a release label, or a title attested by all three sources."
+)
+STAFF_RELEASE_REASON = (
+    "The linked AniList and MyAnimeList entries and Bangumi attest the same full title, "
+    "premiere, format and episode count. Bangumi and AniList also credit the same director "
+    "and another contributor in a different role."
 )
 
 _LATIN_TITLE_CHARS = digits + ascii_letters
@@ -492,7 +499,11 @@ async def discover(session: AsyncSession, *, saved_only: bool) -> list[Any]:
         f"visual_novel_release_matches AS MATERIALIZED ({VISUAL_NOVEL_RELEASE_SOURCES}), "
         f"linked_release_matches AS MATERIALIZED ({LINKED_RELEASE_SOURCES}), "
         f"{_PAIRS}",
-        {"saved_only": saved_only, "coverage": await coverage_parameters(session)},
+        {
+            "saved_only": saved_only,
+            "coverage": await coverage_parameters(session),
+            "linked_staff_roles": STAFF_ROLES,
+        },
     )
     return sorted(rows, key=lambda row: not row.saved)
 
@@ -534,6 +545,8 @@ async def apply_match(session: AsyncSession, row: Any) -> str:
             policy, reason = RELEASE_WINDOW_POLICY, RELEASE_WINDOW_REASON
         if row.linked_release:
             policy, reason = LINKED_RELEASE_POLICY, LINKED_RELEASE_REASON
+            if row.linked_release.get("title_form") == "staff":
+                policy, reason = STAFF_RELEASE_POLICY, STAFF_RELEASE_REASON
     checks = await fetch(
         session,
         """
