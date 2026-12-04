@@ -436,6 +436,9 @@ ORDER BY least(a_root,b_root),greatest(a_root,b_root),
 
 async def discover(session: AsyncSession, *, saved_only: bool) -> list[Any]:
     await session.execute(text("SET LOCAL statement_timeout='120s'"))
+    # The large cross-source query has many branches with few matches. Compiling
+    # every branch costs more than executing it against the staged evidence.
+    await session.execute(text("SET LOCAL jit=off"))
 
     # Give PostgreSQL real cardinality estimates before joining the full census
     # of source names and facts. The staging tables live only for this transaction.
