@@ -299,8 +299,8 @@ record without a model request. Changed evidence, a new prompt or model, and a
 valid draft can resume publication. A provider outage remains retryable. The
 audit includes usage reported for rejected replies.
 
-Descriptions consisting only of punctuation or whitespace stay in the source
-archive. The display generator and citation checks treat them as missing.
+Synopsis placeholders such as punctuation-only descriptions and `N/A` stay in
+the source archive. The display generator and citation checks treat them as missing.
 Works with other eligible metadata can still publish a profile.
 
 Use `--work-family visual-novel` for a snapshot limited to visual novels.
