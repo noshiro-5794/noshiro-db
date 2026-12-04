@@ -267,7 +267,7 @@ async def test_unchanged_source_content_keeps_published_synopsis_after_refresh(b
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("placeholder", [None, "—\u3000\uff1f"])
+@pytest.mark.parametrize("placeholder", [None, "—\u3000\uff1f", "\n\uff2e\uff0f\uff21\t"])
 async def test_metadata_without_permitted_synopsis_is_published(
     bangumi_session, register_provider, monkeypatch, placeholder
 ):
