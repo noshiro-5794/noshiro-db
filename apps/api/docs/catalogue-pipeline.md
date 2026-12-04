@@ -381,6 +381,9 @@ lists it as original and the others list it as original or official. Film
 titles may differ by an explicit release label such as `劇場版`, `剧场版` or
 `Movie` when all three records identify the release as a film. Installment
 markers remain part of the title.
+The same release evidence can use a full title with typographic differences
+when the current Bangumi and AniList records credit the same director and
+another contributor in a different role. The decision retains those credits.
 Competing records for the title and premiere keep the match open. The identity
 decision retains the explicit MyAnimeList ID and all three observations.
 

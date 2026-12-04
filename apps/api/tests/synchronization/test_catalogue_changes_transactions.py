@@ -1004,6 +1004,10 @@ async def test_release_window_uses_exact_dates_and_the_official_identity(
         "tv_movie_label",
         "official_variant",
         "one_official_variant",
+        "staff",
+        "staff_one_contributor",
+        "staff_director_mismatch",
+        "staff_competitor",
     ],
 )
 async def test_linked_anime_release_accepts_a_title_attested_by_either_linked_provider(
@@ -1015,11 +1019,20 @@ async def test_linked_anime_release_accepts_a_title_attested_by_either_linked_pr
     film = variant in {"movie_label", "movie_part"}
     label = film or variant == "tv_movie_label"
     official = variant in {"official_variant", "one_official_variant"}
+    uses_staff = variant.startswith("staff")
     original = "星降る観測所 前編" if label else "星降る観測所"
     episode_count = 1 if film else 12
     b_title = "劇場版 " + original if label else original + "\uff01"
+    if uses_staff:
+        b_title = "星降る\uff5e観測所"
     if variant == "movie_part":
         b_title = b_title.replace("前編", "後編")
+    director = "田中太郎"
+    composer = director if variant == "staff_one_contributor" else "鈴木花子"
+    staff = [
+        {"role": "Director", "node": {"id": 901, "name": {"native": director}}},
+        {"role": "Music", "node": {"id": 902, "name": {"native": composer}}},
+    ]
     mal = await import_anime(
         session,
         {
@@ -1050,6 +1063,7 @@ async def test_linked_anime_release_accepts_a_title_attested_by_either_linked_pr
             },
             "format": "MOVIE" if film else "TV",
             "episodes": episode_count,
+            "staff": {"edges": staff if uses_staff else []},
         },
     )
     if await resolve(session, mal) != await resolve(session, ani):
@@ -1062,15 +1076,24 @@ async def test_linked_anime_release_accepts_a_title_attested_by_either_linked_pr
         "platform": "OVA" if variant == "format" else "MOVIE" if film else "TV",
         "eps": episode_count,
         "total_episodes": episode_count + 2,
+        "infobox": [
+            {
+                "key": "导演",
+                "value": "田辺太郎" if variant == "staff_director_mismatch" else director,
+            },
+            {"key": "音乐", "value": [{"v": composer}]},
+        ]
+        if uses_staff
+        else [],
     }
     bgm = await import_subject(session, item)
-    if variant == "competitor":
+    if variant in {"competitor", "staff_competitor"}:
         await import_subject(session, {**item, "id": 374})
     if variant == "official_variant":
         await import_subject(session, {**item, "id": 374, "name": "別の作品", "name_cn": original})
 
     pairs = await catalogue_reconciliation.discover(session, saved_only=False)
-    if variant not in {"linked", "movie_label", "official_variant"}:
+    if variant not in {"linked", "movie_label", "official_variant", "staff"}:
         assert not pairs
         return
 
@@ -1088,13 +1111,22 @@ async def test_linked_anime_release_accepts_a_title_attested_by_either_linked_pr
     }
     if variant != "linked":
         proof["title_form"] = variant
+    if uses_staff:
+        proof["staff"] = [
+            {"role": "director", "name": director},
+            {"role": "music", "name": composer},
+        ]
     assert pair.linked_release == proof
     assert await catalogue_reconciliation.apply_match(session, pair) == "bound"
     (evidence,) = await fetch(
         session,
         "SELECT e.value FROM match_evidence e JOIN match_candidate c ON c.id=e.candidate_id "
         "WHERE c.policy_version=:policy",
-        {"policy": catalogue_reconciliation.LINKED_RELEASE_POLICY},
+        {
+            "policy": catalogue_reconciliation.STAFF_RELEASE_POLICY
+            if uses_staff
+            else catalogue_reconciliation.LINKED_RELEASE_POLICY
+        },
     )
     assert evidence.value["linked_release"] == proof
     assert evidence.value["corroborating_observation"] == str(pair.corroborating_observation)
