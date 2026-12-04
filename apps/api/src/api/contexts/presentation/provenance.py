@@ -7,7 +7,9 @@ from typing import Any
 from api.shared.timestamps import isoformat
 
 DESCRIPTION_CHARS = 1500
-SYNOPSIS_SOURCE = "provider.slug IS DISTINCT FROM 'mal'"
+SYNOPSIS_EVIDENCE = """
+    provider.slug IS DISTINCT FROM 'mal' AND description.text ~ '[[:alnum:]]'
+"""
 
 PROVENANCE = """
     provider.slug AS provider_slug,

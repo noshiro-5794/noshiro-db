@@ -15,7 +15,7 @@ from . import published
 from .provenance import (
     PROVENANCE,
     PROVENANCE_JOINS,
-    SYNOPSIS_SOURCE,
+    SYNOPSIS_EVIDENCE,
     current_rows,
     row_provenance,
     visible,
@@ -69,7 +69,7 @@ async def _descriptions(
             " description.safety",
             record="description.provider_record_id",
         )
-        + f" AND {SYNOPSIS_SOURCE} ORDER BY description.id",
+        + f" AND {SYNOPSIS_EVIDENCE} ORDER BY description.id",
         {"ids": cluster_ids},
     )
     return [

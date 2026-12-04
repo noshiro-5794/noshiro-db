@@ -302,31 +302,24 @@ async def display(change: changes.Change, root: UUID) -> None:
                 waiting_provider = True
             else:
                 raise outcome
-    failed = any(outcome in ("abstained", "retry_validation") for outcome in outcomes)
-    rejected = "rejected" in outcomes
-    deferred = any(isinstance(outcome, MetadataInProgress) for outcome in outcomes)
-    waiting = failed or deferred or waiting_provider
+    if waiting_provider:
+        note, delay = "Awaiting AI provider", 900
+    elif any(outcome in ("abstained", "retry_validation") for outcome in outcomes):
+        note = "Awaiting valid metadata"
+        delay = min(21600, 1800 * (2 ** min(change.attempts, 4)))
+    elif any(isinstance(outcome, MetadataInProgress) for outcome in outcomes):
+        note, delay = "Metadata generation in progress", 60
+    elif "rejected" in outcomes:
+        note, delay = "Awaiting updated metadata evidence or model configuration", 86400
+    else:
+        note, delay = "", 0
     async with session_scope() as session:
         await changes.finish_phase(
             session,
             change,
-            following="display" if waiting else "complete",
-            note=(
-                "Awaiting AI provider"
-                if waiting_provider
-                else "Awaiting valid metadata"
-                if failed
-                else "Metadata generation in progress"
-                if deferred
-                else "Metadata rejected for unchanged evidence"
-                if rejected
-                else ""
-            ),
-            delay=900
-            if waiting_provider
-            else min(21600, 1800 * (2 ** min(change.attempts, 4)))
-            if failed
-            else (60 if deferred else 0),
+            following="display" if delay else "complete",
+            note=note,
+            delay=delay,
         )
         await fetch(
             session,
@@ -334,8 +327,8 @@ async def display(change: changes.Change, root: UUID) -> None:
             " updated_at=now() WHERE id=:id RETURNING id",
             {
                 "id": run_id,
-                "status": "waiting" if waiting else "succeeded",
-                "done": not waiting,
+                "status": "waiting" if delay else "succeeded",
+                "done": not delay,
             },
         )
 

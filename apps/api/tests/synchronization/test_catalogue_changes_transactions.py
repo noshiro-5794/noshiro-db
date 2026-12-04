@@ -398,6 +398,59 @@ async def test_incremental_display_waits_for_cross_source_identity(
 
 
 @pytest.mark.asyncio
+async def test_rejected_display_revisits_metadata_without_restarting_identity(
+    bangumi_session, register_provider, monkeypatch
+):
+    session = bangumi_session
+    await register_provider("anilist", "AniList")
+    await fetch(session, "UPDATE provider SET ai_usage_policy='allowed' RETURNING id", {})
+    root = await import_subject(
+        session, {"id": 182, "type": 2, "name": "Example", "summary": "A sailing journey."}
+    )
+    anilist = await import_media(session, {"id": 183, "title": {"native": "Example"}})
+    await merge(session, source_id=anilist, target_id=root, method="rule", reason="Same work")
+    assert await catalogue_changes.defer_metadata_backfill(session, root, uuid4(), ready=True)
+
+    @asynccontextmanager
+    async def scope():
+        yield session
+
+    model = AsyncMock(return_value="rejected")
+    monkeypatch.setattr(catalogue_tasks, "generate", model)
+    monkeypatch.setattr(catalogue_tasks, "session_scope", scope)
+    change = await catalogue_changes.claim(session, phase="display", trigger="metadata_backfill")
+    assert change is not None
+    await catalogue_tasks.process(change)
+    (row,) = await fetch(
+        session,
+        "SELECT phase,note,extract(epoch FROM available_at-now())::int AS delay "
+        "FROM catalogue_change WHERE id=:id",
+        {"id": change.id},
+    )
+    assert row.phase == "display"
+    assert row.note == "Awaiting updated metadata evidence or model configuration"
+    assert row.delay == 86400
+    assert (
+        await catalogue_changes.claim(session, phase="display", trigger="metadata_backfill") is None
+    )
+
+    await fetch(
+        session,
+        "UPDATE catalogue_change SET available_at=now() WHERE id=:id RETURNING id",
+        {"id": change.id},
+    )
+    model.return_value = "published"
+    retry = await catalogue_changes.claim(session, phase="display", trigger="metadata_backfill")
+    assert retry is not None and retry.id == change.id
+    await catalogue_tasks.process(retry)
+    assert await catalogue_changes.claim(session, trigger="metadata_backfill") is None
+    (completed,) = await fetch(
+        session, "SELECT phase,note FROM catalogue_change WHERE id=:id", {"id": change.id}
+    )
+    assert tuple(completed) == ("complete", "")
+
+
+@pytest.mark.asyncio
 async def test_complete_source_identity_skips_redundant_counterpart_scan(
     bangumi_session, register_provider, monkeypatch
 ):

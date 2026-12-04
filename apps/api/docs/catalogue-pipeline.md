@@ -293,9 +293,15 @@ to report recoverable work from earlier checkpoints. Add `--apply` to enqueue it
 A first rejected reply leaves a durable display task. The next attempt asks for
 a short rewrite with stricter formatting, while keeping the same source and
 publication checks. Two rejected replies exhaust generation for the same
-evidence, locale, prompt and model. A provider outage remains retryable. A later
-run can try again with changed inputs or reuse a valid draft. The audit includes
-usage reported for rejected replies.
+evidence, locale, prompt and model. The catalogue leaves that display task
+pending and checks it again after a day. An unchanged input reuses the rejection
+record without a model request. Changed evidence, a new prompt or model, and a
+valid draft can resume publication. A provider outage remains retryable. The
+audit includes usage reported for rejected replies.
+
+Descriptions consisting only of punctuation or whitespace stay in the source
+archive. The display generator and citation checks treat them as missing.
+Works with other eligible metadata can still publish a profile.
 
 Use `--work-family visual-novel` for a snapshot limited to visual novels.
 An identity backed by a current VNDB work remains in this scope when Bangumi

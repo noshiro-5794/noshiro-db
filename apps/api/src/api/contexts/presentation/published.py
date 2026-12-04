@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api.contexts.identity.resolution import SOURCE_REDIRECT_METHOD
 from api.db import fetch
 
-from .provenance import DESCRIPTION_CHARS, SYNOPSIS_SOURCE
+from .provenance import DESCRIPTION_CHARS, SYNOPSIS_EVIDENCE
 
 # The original rows remain attached to the revision for audit. An equivalent
 # current observation from the same source can still substantiate publication.
@@ -46,7 +46,7 @@ CITATION_SOURCES = f"""
         LEFT JOIN provider_namespace ns ON ns.id=record.namespace_id
         LEFT JOIN provider ON provider.id=ns.provider_id
         WHERE description.entity_id=archived.entity_id
-          AND {SYNOPSIS_SOURCE}
+          AND {SYNOPSIS_EVIDENCE}
           AND description.provider_record_id IS NOT DISTINCT FROM archived.provider_record_id
           AND description.language=archived.language
           AND description.is_machine_generated=archived.is_machine_generated
