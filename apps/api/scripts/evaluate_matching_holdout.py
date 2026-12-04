@@ -14,9 +14,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 
 from api.config import settings
-from api.contexts.matching.distinct_works import DISTINCT_RELATIONS
+from api.contexts.matching.distinct_works import DISTINCT_RELATIONS, anime_coverage_conflict
 from api.contexts.matching.domain import MatchProposal
+from api.contexts.matching.evaluation import PROTOCOL, WORK_FAMILIES, WorkFamily, policy_fingerprint
+from api.contexts.matching.evaluation import work_family as candidate_family
 from api.contexts.matching.prompt import PROMPT_VERSION, SYSTEM_PROMPT
+from api.contexts.matching.service import USE_CASE as MATCHING_USE_CASE
 from api.contexts.matching.service import matching_input, sources_allow_ai
 from api.db import fetch
 from api.shared.ai import AIError, complete_json
@@ -34,6 +37,7 @@ class Case(BaseModel):
     input_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     cohort: Literal["candidate_threshold", "related_distinct"]
     expected: Literal["same", "distinct"]
+    work_family: WorkFamily | None = None
 
 
 class Manifest(BaseModel):
@@ -43,6 +47,10 @@ class Manifest(BaseModel):
     prompt_version: str
     candidate_policy: str
     minimum_score: Decimal
+    minimum_margin: Decimal | None = None
+    minimum_evidence_types: int | None = None
+    required_precision: Decimal | None = None
+    work_family: WorkFamily | None = None
     cases: list[Case]
 
 
@@ -72,22 +80,48 @@ async def assess(
 ) -> tuple[str, MatchProposal | None]:
     async with session_scope() as session:
         rows = await fetch(
-            session, "SELECT * FROM match_candidate WHERE id=:id", {"id": case.candidate_id}
+            session,
+            """
+            SELECT c.*,lhs.work_type AS left_type,rhs.work_type AS right_type
+            FROM match_candidate c JOIN work lhs ON lhs.entity_id=c.left_entity_id
+            JOIN work rhs ON rhs.entity_id=c.right_entity_id WHERE c.id=:id
+            """,
+            {"id": case.candidate_id},
         )
         if not rows:
             return "input_changed", None
         candidate = rows[0]
         if candidate.policy_version != manifest.candidate_policy:
             return "input_changed", None
+        family = candidate_family(candidate.left_type, candidate.right_type)
+        if family is None or (case.work_family is not None and family != case.work_family):
+            return "family_changed", None
+        if manifest.work_family is not None and family != manifest.work_family:
+            return "family_changed", None
         if labels.label(labels.pair(candidate.left_entity_id, candidate.right_entity_id)) != (
             case.expected
         ):
             return "label_changed", None
         if not await sources_allow_ai(session, candidate):
             return "source_policy_changed", None
-        payload, _ = await matching_input(session, candidate)
-        if payload_hash(payload) != case.input_hash:
+        payload, evidence_types = await matching_input(session, candidate)
+        if payload["hard_conflicts"] or payload_hash(payload) != case.input_hash:
             return "input_changed", None
+        if manifest.minimum_evidence_types is not None and (
+            evidence_types < manifest.minimum_evidence_types
+        ):
+            return "cohort_changed", None
+        if manifest.minimum_margin is not None:
+            eligible = (
+                candidate.score >= manifest.minimum_score
+                and candidate.runner_up_margin >= manifest.minimum_margin
+            )
+            if eligible != (case.cohort == "candidate_threshold"):
+                return "cohort_changed", None
+        if case.cohort == "candidate_threshold" and await anime_coverage_conflict(
+            session, left=candidate.left_entity_id, right=candidate.right_entity_id
+        ):
+            return "coverage_conflict", None
         parameters = {
             "use_case": USE_CASE,
             "model": manifest.model,
@@ -157,6 +191,7 @@ async def evaluate(manifest: Manifest, max_model_calls: int) -> dict[str, Any]:
     counts: Counter[str] = Counter()
     votes: dict[str, Counter[str]] = defaultdict(Counter)
     gated: dict[str, Counter[str]] = defaultdict(Counter)
+    families: dict[WorkFamily, Counter[str]] = defaultdict(Counter)
     threshold = [case for case in manifest.cases if case.cohort == "candidate_threshold"]
     challenges = [case for case in manifest.cases if case.cohort == "related_distinct"]
     cases = (
@@ -178,7 +213,10 @@ async def evaluate(manifest: Manifest, max_model_calls: int) -> dict[str, Any]:
                 and case.cohort == "candidate_threshold"
                 and proposal.confidence >= manifest.minimum_score
             )
-            gated[case.cohort][f"{'bind' if eligible else 'withhold'}_{case.expected}"] += 1
+            result = f"{'bind' if eligible else 'withhold'}_{case.expected}"
+            gated[case.cohort][result] += 1
+            if case.work_family and case.cohort == "candidate_threshold":
+                families[case.work_family][result] += 1
     return {
         "manifest": manifest.fingerprint,
         "cases": len(manifest.cases),
@@ -187,14 +225,122 @@ async def evaluate(manifest: Manifest, max_model_calls: int) -> dict[str, Any]:
             name: {"model": summary(values), "numeric_gate": summary(gated[name])}
             for name, values in votes.items()
         },
+        "family_numeric_gates": {family: summary(values) for family, values in families.items()},
     }
+
+
+def qualification(manifest: Manifest, report: dict[str, Any], policy: Any) -> list[str]:
+    if (
+        manifest.candidate_policy,
+        manifest.minimum_score,
+        manifest.minimum_margin,
+        manifest.minimum_evidence_types,
+        manifest.required_precision,
+    ) != (
+        policy.policy_version,
+        policy.minimum_score,
+        policy.minimum_margin,
+        policy.minimum_evidence_types,
+        policy.required_evaluation_precision,
+    ):
+        return ["configuration_changed"]
+
+    problems = []
+    if manifest.work_family is not None:
+        problems.append("catalogue_scope_required")
+    if report["status"].get("scored", 0) + report["status"].get("reused", 0) != len(manifest.cases):
+        problems.append("incomplete_holdout")
+    for family in WORK_FAMILIES:
+        counts = report["family_numeric_gates"].get(family, {})
+        same, distinct = counts.get("bind_same", 0), counts.get("bind_distinct", 0)
+        if not same or not (distinct + counts.get("withhold_distinct", 0)):
+            problems.append(f"{family}:insufficient_qualified_cases")
+        elif Decimal(same) / Decimal(same + distinct) < policy.required_evaluation_precision:
+            problems.append(f"{family}:precision_below_requirement")
+    return problems
+
+
+async def record(manifest: Manifest, report: dict[str, Any]) -> dict[str, Any]:
+    async with session_scope() as session:
+        rows = await fetch(
+            session,
+            "SELECT * FROM ai_policy WHERE use_case=:use_case FOR SHARE",
+            {"use_case": MATCHING_USE_CASE},
+        )
+        if not rows:
+            raise ValueError("Automatic matching policy is missing.")
+        (policy,) = rows
+        problems = qualification(manifest, report, policy)
+        scope = manifest.work_family or "catalogue"
+        metrics = {
+            **report,
+            "protocol": PROTOCOL,
+            "scope": scope,
+            "model": manifest.model,
+            "prompt": manifest.prompt_version,
+            "policy_fingerprint": policy_fingerprint(policy),
+            "qualification_problems": problems,
+        }
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
+            {"key": f"matching-evaluation:{manifest.fingerprint}"},
+        )
+        result = await fetch(
+            session,
+            """
+            WITH last_run AS (
+                SELECT id, metrics - 'status' AS result FROM ai_evaluation_run
+                WHERE use_case=:use_case AND policy_version=:version AND dataset_version=:dataset
+                ORDER BY created_at DESC,id DESC LIMIT 1
+            )
+            INSERT INTO ai_evaluation_run(id,use_case,policy_version,dataset_version,sample_count,
+                precision,recall,metrics,passed,created_at)
+            SELECT gen_random_uuid(),:use_case,:version,:dataset,:count,:precision,:recall,
+                CAST(:metrics AS jsonb),:passed,now()
+            WHERE NOT EXISTS (SELECT 1 FROM last_run WHERE result=CAST(:metrics AS jsonb)-'status')
+            RETURNING id
+            """,
+            {
+                "use_case": MATCHING_USE_CASE,
+                "version": manifest.candidate_policy,
+                "dataset": manifest.fingerprint,
+                "count": report["status"].get("scored", 0) + report["status"].get("reused", 0),
+                "precision": report["cohorts"]
+                .get("candidate_threshold", {})
+                .get("numeric_gate", {})
+                .get("precision_on_labelled_binds")
+                or 0,
+                "recall": report["cohorts"]
+                .get("candidate_threshold", {})
+                .get("numeric_gate", {})
+                .get("recall_on_labelled_same_works")
+                or 0,
+                "metrics": json.dumps(metrics),
+                "passed": not problems,
+            },
+        )
+        return {"recorded": bool(result), "passed": not problems, "reasons": problems}
+
+
+async def run(manifest: Manifest, max_model_calls: int, *, record_result: bool) -> dict[str, Any]:
+    report = await evaluate(manifest, max_model_calls)
+    if record_result:
+        report["evaluation"] = await record(manifest, report)
+    return report
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--max-model-calls", type=int, default=0)
+    parser.add_argument(
+        "--record", action="store_true", help="Record the evaluation in PostgreSQL."
+    )
     args = parser.parse_args()
     if args.max_model_calls < 0:
         parser.error("--max-model-calls must be non-negative")
-    print(json.dumps(asyncio.run(evaluate(load(args.manifest), args.max_model_calls))))
+    print(
+        json.dumps(
+            asyncio.run(run(load(args.manifest), args.max_model_calls, record_result=args.record))
+        )
+    )

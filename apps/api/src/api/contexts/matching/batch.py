@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api.config import settings
 from api.contexts.identity.work_families import are_bindable
 from api.contexts.index import resolution
-from api.contexts.matching.distinct_works import explicitly_distinct
+from api.contexts.matching.distinct_works import anime_coverage_conflict, explicitly_distinct
 from api.contexts.matching.prompt import PROMPT_VERSION
 from api.contexts.matching.service import (
     USE_CASE,
@@ -253,6 +253,14 @@ async def apply_proposals(
             or proposal.evidence_types < policy.minimum_evidence_types
         ):
             reasons.append("automatic_policy_gate")
+        if (
+            policy is not None
+            and not reasons
+            and await anime_coverage_conflict(
+                session, left=proposal.left_entity_id, right=proposal.right_entity_id
+            )
+        ):
+            reasons.append("episode_coverage_conflict")
         if (
             not apply
             and not reasons

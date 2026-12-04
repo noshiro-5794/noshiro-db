@@ -6,13 +6,15 @@ import json
 from collections import Counter, defaultdict
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import text
 
 from api.config import settings
 from api.contexts.matching.distinct_works import DISTINCT_RELATIONS
+from api.contexts.matching.evaluation import WORK_FAMILIES, WorkFamily
+from api.contexts.matching.evaluation import work_family as candidate_family
 from api.contexts.matching.prompt import PROMPT_VERSION
 from api.contexts.matching.service import current_work_attributes, matching_input
 from api.db import fetch
@@ -125,8 +127,15 @@ EVALUATION_EVIDENCE = """
 """
 
 EVALUATION_CANDIDATES = f"""
-SELECT c.* FROM match_candidate c
+SELECT c.*,lhs.work_type AS left_type,rhs.work_type AS right_type FROM match_candidate c
+JOIN work lhs ON lhs.entity_id=c.left_entity_id JOIN work rhs ON rhs.entity_id=c.right_entity_id
 WHERE c.score>=:score AND c.runner_up_margin>=:margin AND {EVALUATION_EVIDENCE}
+AND NOT EXISTS (
+    SELECT 1 FROM anime_profile a,anime_profile b
+    WHERE a.work_id=c.left_entity_id AND b.work_id=c.right_entity_id
+      AND ((a.episode_count>0 AND b.episode_count>0 AND a.episode_count<>b.episode_count)
+        OR abs(extract(year FROM a.premiered_on)-extract(year FROM b.premiered_on))>1)
+)
 ORDER BY c.score DESC,c.runner_up_margin DESC,c.id
 """
 
@@ -134,8 +143,10 @@ RELATED_CHALLENGES = f"""
 WITH related(lhs,rhs) AS (
   SELECT * FROM unnest(CAST(:left_ids AS uuid[]),CAST(:right_ids AS uuid[]))
 )
-SELECT c.* FROM related JOIN match_candidate c
+SELECT c.*,lhs.work_type AS left_type,rhs.work_type AS right_type
+FROM related JOIN match_candidate c
   ON c.left_entity_id=related.lhs AND c.right_entity_id=related.rhs
+JOIN work lhs ON lhs.entity_id=c.left_entity_id JOIN work rhs ON rhs.entity_id=c.right_entity_id
 WHERE c.score>=0.5
   AND (c.score<:score OR c.runner_up_margin<:margin)
   AND {EVALUATION_EVIDENCE}
@@ -275,7 +286,7 @@ def select_related_challenges(
 
 
 async def prepare_holdout(
-    *, max_per_label: int, work_family: Literal["anime", "visual-novel"] | None = None
+    *, max_per_label: int, work_family: WorkFamily | None = None
 ) -> dict[str, Any]:
     """Select deterministic cases and freeze the exact inference input fingerprints."""
     async with session_scope() as session:
@@ -309,9 +320,6 @@ async def prepare_holdout(
             labels.pair(row.left_entity_id, row.right_entity_id)
             for row in await fetch(session, EVALUATED_PAIRS, {})
         }
-        inventory, selection = select_holdout(
-            candidates, labels, max_per_label=max_per_label, previously_evaluated=evaluated
-        )
         related = labels.distinct_source_pairs()
         challenges = await fetch(
             session,
@@ -322,28 +330,55 @@ async def prepare_holdout(
                 "right_ids": [pair[1] for pair in related],
             },
         )
-        challenge_count, challenge_sample = select_related_challenges(
-            challenges, labels, previously_evaluated=evaluated, limit=max_per_label
-        )
-        cases = []
-        samples = [("candidate_threshold", label, candidate) for label, candidate in selection] + [
-            ("related_distinct", "distinct", candidate) for candidate in challenge_sample
-        ]
+        samples = []
+        inventory: Counter[str] = Counter()
+        selection = []
+        challenge_count = 0
+        challenge_sample = []
+        for family in WORK_FAMILIES if work_family is None else (work_family,):
+            counts, selected = select_holdout(
+                [
+                    row
+                    for row in candidates
+                    if candidate_family(row.left_type, row.right_type) == family
+                ],
+                labels,
+                max_per_label=max_per_label,
+                previously_evaluated=evaluated,
+            )
+            total, related_sample = select_related_challenges(
+                [
+                    row
+                    for row in challenges
+                    if candidate_family(row.left_type, row.right_type) == family
+                ],
+                labels,
+                previously_evaluated=evaluated,
+                limit=max_per_label,
+            )
+            inventory.update(counts)
+            selection.extend(selected)
+            challenge_count += total
+            challenge_sample.extend(related_sample)
+            samples.extend(("candidate_threshold", label, row, family) for label, row in selected)
+            samples.extend(("related_distinct", "distinct", row, family) for row in related_sample)
         identifiers = list(
             dict.fromkeys(
                 str(identifier)
-                for _, _, candidate in samples
+                for _, _, candidate, _ in samples
                 for identifier in (candidate.left_entity_id, candidate.right_entity_id)
             )
         )
         attributes = await current_work_attributes(session, identifiers) if identifiers else {}
-        for cohort, label, candidate in samples:
+        cases = []
+        for cohort, label, candidate, family in samples:
             payload, _ = await matching_input(session, candidate, attributes=attributes)
             cases.append(
                 {
                     "candidate_id": str(candidate.id),
                     "cohort": cohort,
                     "expected": label,
+                    "work_family": family,
                     "input_hash": payload_hash(payload),
                 }
             )

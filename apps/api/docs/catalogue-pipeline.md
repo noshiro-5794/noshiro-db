@@ -222,9 +222,14 @@ Run `uv run python -m scripts.evaluate_matching_holdout FILE` to verify a
 manifest against current source labels, provider permissions and inference
 inputs without calling the model. With `--max-model-calls N`, the evaluator
 submits at most that many unscored cases and resumes previously completed
-results from the audit records. It reports the threshold cohort and the
-related-work challenge separately. Evaluation does not apply identity
-decisions or change the production policy.
+results from the audit records. It reports threshold and related-work cases
+separately. Add `--record` to store the evaluated manifest and its metrics in
+PostgreSQL. A catalogue-wide pass requires a complete holdout and qualifying
+same-work and distinct-work examples in both work families. Each family must
+meet the configured precision. The worker checks the evaluation against its
+model, prompt, candidate policy and thresholds. Anime with conflicting episode
+coverage is held for source reconciliation. The evaluator leaves the production
+policy and work identities unchanged.
 
 Discovery updates a pending candidate in place when the evidence changes.
 The matcher claims a run for the candidate, prompt, model and input fingerprint,
