@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.db import fetch
 
-from .provenance import DESCRIPTION_CHARS, SYNOPSIS_SOURCE, current_rows
+from .provenance import DESCRIPTION_CHARS, SYNOPSIS_EVIDENCE, current_rows
 from .summary import entity_summary
 from .work_fields import DETAILED_WORK_TYPES, candidates
 
@@ -130,7 +130,7 @@ async def _descriptions(
         )
         + AI_SOURCE
         + " AND (NOT :for_ai OR NOT description.is_machine_generated)"
-        + f" AND {SYNOPSIS_SOURCE}"
+        + f" AND {SYNOPSIS_EVIDENCE}"
         + " ORDER BY (description.language = :language) DESC,"
         " description.language, description.id",
         {"ids": cluster, "language": language, "for_ai": for_ai},

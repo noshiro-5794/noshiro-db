@@ -267,8 +267,9 @@ async def test_unchanged_source_content_keeps_published_synopsis_after_refresh(b
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("placeholder", [None, "—\u3000\uff1f"])
 async def test_metadata_without_permitted_synopsis_is_published(
-    bangumi_session, register_provider, monkeypatch
+    bangumi_session, register_provider, monkeypatch, placeholder
 ):
     session = bangumi_session
     await register_provider("mal", "MyAnimeList")
@@ -277,7 +278,10 @@ async def test_metadata_without_permitted_synopsis_is_published(
     mal = await import_anime(
         session, {"id": 927, "title": "Example", "num_episodes": 12, "synopsis": synopsis}
     )
-    root = await import_subject(session, {"id": 928, "type": 2, "name": "Example"})
+    subject = {"id": 928, "type": 2, "name": "Example"}
+    if placeholder:
+        subject["summary"] = placeholder
+    root = await import_subject(session, subject)
     await merge(session, source_id=mal, target_id=root, method="rule", reason="Same anime")
     run_id = await create_run(
         session, title="Metadata", scope="test", key=str(uuid4()), metadata={}
