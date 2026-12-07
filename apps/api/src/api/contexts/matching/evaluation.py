@@ -3,6 +3,7 @@
 from typing import Any, Literal
 
 from api.config import settings
+from api.contexts.matching.distinct_works import DISTINCT_RELATIONS
 from api.contexts.matching.prompt import PROMPT_VERSION
 from api.shared.inference import payload_hash
 
@@ -31,5 +32,6 @@ def policy_fingerprint(policy: Any) -> str:
             "minimum_margin": str(policy.minimum_margin),
             "minimum_evidence_types": policy.minimum_evidence_types,
             "required_precision": str(policy.required_evaluation_precision),
+            "distinct_relations": sorted(DISTINCT_RELATIONS),
         }
     )

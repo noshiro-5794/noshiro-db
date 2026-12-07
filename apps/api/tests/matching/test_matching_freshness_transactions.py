@@ -7,9 +7,12 @@ from uuid import uuid4
 
 import pytest
 
+from api.contexts.identity.relations import canonical_relation_type
 from api.contexts.index.resolution import merge, resolve
+from api.contexts.ingestion.relations import relation
 from api.contexts.matching import batch, service
 from api.contexts.matching.catalogue_candidates import pending_counterparts
+from api.contexts.matching.distinct_works import explicitly_distinct
 from api.contexts.matching.evaluation import PROTOCOL, policy_fingerprint
 from api.contexts.synchronization import catalogue_changes
 from api.db import fetch
@@ -21,6 +24,53 @@ from api.worker.subject_import import import_subject
 from api.worker.tasks import catalogue_changes as catalogue_tasks
 from scripts import evaluate_matching_holdout as holdout
 from scripts.audit_matching_policy import SourceLabels
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source_relation", ["ALTERNATIVE", "PARENT", "SUMMARY", "FULL_STORY", "fan"]
+)
+async def test_current_typed_relationship_excludes_identity_counterpart(
+    bangumi_session, register_provider, source_relation
+):
+    session = bangumi_session
+    await register_provider("anilist", "AniList")
+    source = await import_media(session, {"id": 761, "title": {"native": "Shared Title"}})
+    target = await import_subject(session, {"id": 762, "type": 2, "name": "Shared Title"})
+    result = await ProviderCandidateService(session).generate_candidates(
+        source_entity_ids=(source,)
+    )
+    assert result["created_ids"]
+    assert await pending_counterparts(session, {source}, "anime")
+
+    (row,) = await fetch(
+        session,
+        """
+        SELECT current.observation_id FROM entity_representation rep
+        JOIN provider_current_observation current USING(provider_record_id)
+        WHERE rep.entity_id=:id AND current.schema_name='index.work'
+        """,
+        {"id": source},
+    )
+    await relation(
+        session,
+        source,
+        target,
+        row.observation_id,
+        relation_type=canonical_relation_type(source_relation),
+        json_pointer="/relations",
+        raw_relation=source_relation,
+    )
+    assert await explicitly_distinct(session, left={target}, right={source})
+    assert not await pending_counterparts(session, {source}, "anime")
+    await fetch(
+        session,
+        "DELETE FROM provider_current_observation WHERE observation_id=:obs"
+        " RETURNING observation_id",
+        {"obs": row.observation_id},
+    )
+    assert not await explicitly_distinct(session, left={target}, right={source})
+    assert await pending_counterparts(session, {source}, "anime")
 
 
 @pytest.mark.asyncio

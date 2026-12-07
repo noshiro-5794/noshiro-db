@@ -9,9 +9,14 @@ from api.db import fetch
 DISTINCT_RELATIONS = (
     "sequel",
     "prequel",
+    "alternate-version",
     "alternative-version",
     "remake",
     "side-story",
+    "parent-story",
+    "summary",
+    "full-story",
+    "fandisc",
     "same-season",
 )
 
