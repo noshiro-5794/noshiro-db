@@ -16,6 +16,7 @@ from api.contexts.matching.episode_reconciliation import reconcile as reconcile_
 from api.contexts.synchronization import campaigns
 from api.db import fetch
 from api.shared.dispatch import SYNC_TASK, publish
+from api.worker import episode_evidence
 from api.worker.frontier import highest_stored_id
 from api.worker.runtime import run
 from api.worker.season_sources import local_today
@@ -104,6 +105,13 @@ async def schedule() -> dict[str, str]:
             task = publish(SYNC_TASK, {"campaign_id": str(identifier)}, queue="sync")
             if task is not None:
                 tasks[provider] = str(identifier)
+    for provider in episode_evidence.PROVIDERS:
+        async with session_scope() as session:
+            identifier = await episode_evidence.due_campaign(session, provider, today)
+        if identifier is not None:
+            task = publish(SYNC_TASK, {"campaign_id": str(identifier)}, queue="sync")
+            if task is not None:
+                tasks[f"episode-evidence:{provider}"] = str(identifier)
     return tasks
 
 

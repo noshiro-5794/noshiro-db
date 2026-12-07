@@ -327,6 +327,11 @@ release dates across providers. Title comparison folds case, whitespace and
 full-width Latin letters and digits. Anime also requires equal episode counts.
 The same scheduled task checks dated episode coverage and records verified
 overlaps when providers divide a run differently.
+The source scheduler also submits bounded episode refreshes for completed anime
+with unresolved AniList and Bangumi comparisons and a disputed episode count.
+It selects up to twelve works per provider per day and gives attempted records
+a thirty-day interval before another refresh. The daily verification uses the
+resulting observations through its normal identity checks.
 It checks source overlap across the current identity groups before ranking
 alternatives and retains the best evidence for each pair of groups. A
 binding decision still rechecks current evidence and membership.
