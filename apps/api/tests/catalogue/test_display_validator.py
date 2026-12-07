@@ -182,3 +182,21 @@ def test_unknown_cover_is_rejected() -> None:
         DisplayProposal(title_name_id=1, cover_asset_id="00000000-0000-0000-0000-000000000000"),
     )
     assert any("cover_asset_id" in error for error in errors)
+
+
+@pytest.mark.parametrize(
+    ("description", "valid"),
+    [
+        ("两位朋友在旅行途中相遇。", False),
+        ("二人は旅の途中で出会う。", True),
+        ("\uff83\uff7d\uff84\uff83\uff9e\uff7d。", True),
+    ],
+)
+def test_ai_japanese_synopsis_requires_kana(description, valid):
+    proposal = DisplayProposal(
+        title_name_id=1,
+        description_text=description,
+        description_source_ids=[10],
+        is_machine_generated=True,
+    )
+    assert (not validate(bundle(), proposal, language="ja-JP")) is valid

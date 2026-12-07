@@ -9,6 +9,7 @@ from api.contexts.identity.resolution import SOURCE_REDIRECT_METHOD
 from api.db import fetch
 
 from .provenance import DESCRIPTION_CHARS, SYNOPSIS_EVIDENCE
+from .synopsis_language import passes_japanese_script_check
 
 # The original rows remain attached to the revision for audit. An equivalent
 # current observation from the same source can still substantiate publication.
@@ -138,6 +139,10 @@ async def description(
     session: AsyncSession, *, members: list[str], current: Any
 ) -> dict[str, Any] | None:
     if not current.description_text:
+        return None
+    if current.is_machine_generated and not passes_japanese_script_check(
+        current.language, current.description_text
+    ):
         return None
     rows = await fetch(
         session,
