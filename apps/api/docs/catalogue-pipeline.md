@@ -188,6 +188,9 @@ recall on known pairs. Keep the sample independent of model predictions. Hold
 uncalibrated predictions in the inference audit. Reuse a model result when the
 input fingerprint matches. Apply an identity decision only against current
 source evidence and an unchanged identity group.
+Current sequel, recap, alternate-version, parent-story and fan-disc links
+distinguish work identities. The same relationship types supply labelled
+distinct works for evaluation.
 
 Run `uv run python -m scripts.audit_matching_policy` to compare saved model
 proposals against independently attested same-work and distinct-work pairs.
