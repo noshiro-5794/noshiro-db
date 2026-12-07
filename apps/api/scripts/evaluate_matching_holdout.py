@@ -105,7 +105,9 @@ async def assess(
         if not await sources_allow_ai(session, candidate):
             return "source_policy_changed", None
         payload, evidence_types = await matching_input(session, candidate)
-        if payload["hard_conflicts"] or payload_hash(payload) != case.input_hash:
+        if payload["hard_conflicts"]:
+            return "current_conflict", None
+        if payload_hash(payload) != case.input_hash:
             return "input_changed", None
         if manifest.minimum_evidence_types is not None and (
             evidence_types < manifest.minimum_evidence_types

@@ -234,6 +234,11 @@ model, prompt, candidate policy and thresholds. Anime with conflicting episode
 coverage is held for source reconciliation. The evaluator leaves the production
 policy and work identities unchanged.
 
+Holdout preparation removes comparisons blocked by current source facts before
+sampling. The manifest counts excluded candidate rows in each cohort. During a
+replay, `current_conflict` indicates a binding guard and `input_changed`
+indicates that the frozen evidence no longer matches.
+
 Discovery updates a pending candidate in place when the evidence changes.
 The matcher claims a run for the candidate, prompt, model and input fingerprint,
 then releases the database transaction before inference. A late result retains
