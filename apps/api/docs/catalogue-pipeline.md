@@ -298,6 +298,10 @@ pending and checks it again after a day. An unchanged input reuses the rejection
 record without a model request. Changed evidence, a new prompt or model, and a
 valid draft can resume publication. A provider outage remains retryable. The
 audit includes usage reported for rejected replies.
+Cloud reply field choices are resolved to eligible source rows before
+validation. A repeated field key keeps the first eligible choice. An unknown
+title falls back to the source title selection, and an unknown cover is
+dropped. Synopsis citations remain subject to the normal publication checks.
 
 Synopsis placeholders such as punctuation-only descriptions and `N/A` stay in
 the source archive. The display generator and citation checks treat them as missing.

@@ -10,7 +10,7 @@ from api.shared.ai import AIResponseFormatError, complete_json
 
 from .display import DisplayProposal
 from .rules import propose
-from .work_fields import FieldChoice
+from .work_fields import MAX_FIELDS, FieldChoice
 
 SYSTEM_PROMPT = """\
 Compose the localized catalogue metadata for one work. The synopsis must be fresh prose.
@@ -78,6 +78,22 @@ class MetadataReply(BaseModel):
     fields: list[FieldSelection] = Field(default_factory=list)
 
 
+def _field_choices(
+    selections: list[FieldSelection], fields: list[dict[str, Any]]
+) -> list[FieldChoice]:
+    choices: dict[str, FieldChoice] = {}
+    for selection in selections:
+        label = selection.label.strip()
+        if selection.field_id > len(fields) or not label:
+            continue
+        field = fields[selection.field_id - 1]
+        if field["key"] not in choices:
+            choices[field["key"]] = FieldChoice(evidence_id=field["id"], label=label)
+        if len(choices) == MAX_FIELDS:
+            break
+    return list(choices.values())
+
+
 def _bundle_for_prompt(bundle: dict[str, Any]) -> dict[str, Any]:
     return {
         "language": bundle["language"],
@@ -111,20 +127,17 @@ async def propose_with_model(
         raise AIResponseFormatError(
             usage, message="AI metadata reply did not match its schema"
         ) from error
-    fields = bundle.get("fields", [])
+    titles = {name["id"] for name in bundle["names"]}
+    covers = {media["asset_id"] for media in bundle["media"]}
     proposal = DisplayProposal(
         title_name_id=reply.title_name_id
-        if reply.title_name_id is not None
+        if reply.title_name_id in titles and reply.title_name_id is not None
         else base.title_name_id,
         description_text=reply.description,
         description_source_ids=reply.description_source_ids,
-        cover_asset_id=reply.cover_asset_id or None,
+        cover_asset_id=reply.cover_asset_id if reply.cover_asset_id in covers else None,
         is_machine_generated=True,
         confidence=None,
-        fields=[
-            FieldChoice(evidence_id=fields[choice.field_id - 1]["id"], label=choice.label)
-            for choice in reply.fields
-            if choice.field_id <= len(fields)
-        ],
+        fields=_field_choices(reply.fields, bundle.get("fields", [])),
     )
     return proposal, usage
