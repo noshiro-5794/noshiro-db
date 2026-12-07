@@ -404,6 +404,8 @@ worker resolves the current identity again before publishing, and reuses valid
 drafts when their evidence still matches.
 
 AniList checks a fixed range ending at the newest anime ID returned by the API.
+If AniList reports another page, discovery advances only when every requested ID
+is already present in that response.
 MyAnimeList checks through the most recent confirmed ID from its scheduled probe.
 Both revisit recent IDs for entries that appeared late, including older works
 newly added to a source. Each campaign can resume from its last discovery page.

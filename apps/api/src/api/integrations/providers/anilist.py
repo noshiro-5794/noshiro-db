@@ -520,11 +520,16 @@ class AniListClient:
         if not isinstance(media, list) or not isinstance(pagination, dict):
             raise ProviderError("AniList returned an incomplete catalogue ID window.")
         found = [item.get("id") if isinstance(item, dict) else None for item in media]
-        if pagination.get("hasNextPage") is not False or any(
+        has_next = pagination.get("hasNextPage")
+        if type(has_next) is not bool or any(
             type(identifier) is not int or identifier not in window.ids for identifier in found
         ):
             raise ProviderError("AniList returned inconsistent catalogue IDs.")
-        return window.page(tuple(str(identifier) for identifier in dict.fromkeys(found)))
+        distinct = dict.fromkeys(found)
+        # A filled id_in page can report another page even when every requested ID is present.
+        if has_next and len(distinct) != len(window.ids):
+            raise ProviderError("AniList returned an incomplete catalogue ID window.")
+        return window.page(tuple(str(identifier) for identifier in distinct))
 
     def discover_anime_delta_page(
         self, *, watermark: str, cursor: str | None = None, page_size: int = 50
