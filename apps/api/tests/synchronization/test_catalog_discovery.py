@@ -173,6 +173,32 @@ def test_anilist_id_delta_keeps_the_ceiling_when_resuming_sparse_windows():
     ]
 
 
+@pytest.mark.parametrize(
+    ("cursor", "ids", "expected"),
+    [
+        ("109:110", [110], DeltaPage(("110",), None, "110")),
+        ("108:110", [109, 110], DeltaPage(("109", "110"), None, "110")),
+        ("108:110", [110], None),
+        ("108:110", [110, 110], None),
+        ("108:110", [109, 111], None),
+    ],
+)
+def test_anilist_id_delta_requires_complete_coverage_when_provider_reports_another_page(
+    monkeypatch, cursor, ids, expected
+):
+    client = AniListClient()
+    monkeypatch.setattr(
+        client,
+        "query",
+        lambda *_: {"Page": {"media": [{"id": i} for i in ids], "pageInfo": {"hasNextPage": True}}},
+    )
+    if expected is None:
+        with pytest.raises(ProviderError):
+            client.discover_new_anime_ids(watermark="100", cursor=cursor)
+    else:
+        assert client.discover_new_anime_ids(watermark="100", cursor=cursor) == expected
+
+
 @pytest.mark.asyncio
 async def test_mal_id_delta_uses_confirmed_ceiling_and_skips_mapped_ids(monkeypatch):
     monkeypatch.setattr(discovery, "highest_stored_id", AsyncMock(return_value=12))
