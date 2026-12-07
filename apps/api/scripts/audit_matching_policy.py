@@ -10,6 +10,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.config import settings
 from api.contexts.matching.distinct_works import DISTINCT_RELATIONS
@@ -19,7 +20,7 @@ from api.contexts.matching.prompt import PROMPT_VERSION
 from api.contexts.matching.service import current_work_attributes, matching_input
 from api.db import fetch
 from api.shared.inference import payload_hash
-from api.worker.candidates import POLICY_VERSION
+from api.worker.candidates import POLICY_VERSION, ProviderCandidateService
 from api.worker.session import session_scope
 
 SAME_WORK = """
@@ -112,7 +113,13 @@ EVALUATION_EVIDENCE = """
                 AND w.work_type=ANY(CAST(:work_types AS text[])))
   ))
   AND EXISTS (
-    SELECT 1 FROM match_evidence e WHERE e.candidate_id=c.id GROUP BY e.candidate_id
+    SELECT 1 FROM match_evidence e WHERE e.candidate_id=c.id
+    AND (e.observation_id IS NULL OR EXISTS (
+      SELECT 1 FROM provider_current_observation current
+      JOIN provider_record record ON record.id=current.provider_record_id
+      WHERE current.observation_id=e.observation_id AND record.status='active'
+    ))
+    GROUP BY e.candidate_id
     HAVING count(DISTINCT e.evidence_type)>=:evidence_types
   )
   AND EXISTS (
@@ -285,6 +292,40 @@ def select_related_challenges(
     return len(selected), list(selected.values())[:limit]
 
 
+async def screen_current_conflicts(
+    session: AsyncSession,
+    candidates: list[Any],
+    labels: SourceLabels,
+    previously_evaluated: set[tuple[UUID, UUID]],
+) -> tuple[set[UUID], dict[str, dict[str, Any]]]:
+    labelled = []
+    for candidate in candidates:
+        if not candidate_family(candidate.left_type, candidate.right_type):
+            continue
+        pair = labels.pair(candidate.left_entity_id, candidate.right_entity_id)
+        if pair not in previously_evaluated and labels.label(pair) in {"same", "distinct"}:
+            labelled.append(candidate)
+    identifiers = list(
+        dict.fromkeys(
+            str(identifier)
+            for candidate in labelled
+            for identifier in (candidate.left_entity_id, candidate.right_entity_id)
+        )
+    )
+    attributes = {}
+    for start in range(0, len(identifiers), 500):
+        attributes.update(await current_work_attributes(session, identifiers[start : start + 500]))
+    blocked = set()
+    for candidate in labelled:
+        _, conflicts = ProviderCandidateService._compare(
+            source=attributes[str(candidate.left_entity_id)],
+            target=attributes[str(candidate.right_entity_id)],
+        )
+        if conflicts:
+            blocked.add(candidate.id)
+    return blocked, attributes
+
+
 async def prepare_holdout(
     *, max_per_label: int, work_family: WorkFamily | None = None
 ) -> dict[str, Any]:
@@ -330,6 +371,9 @@ async def prepare_holdout(
                 "right_ids": [pair[1] for pair in related],
             },
         )
+        blocked, attributes = await screen_current_conflicts(
+            session, candidates + challenges, labels, evaluated
+        )
         samples = []
         inventory: Counter[str] = Counter()
         selection = []
@@ -341,6 +385,7 @@ async def prepare_holdout(
                     row
                     for row in candidates
                     if candidate_family(row.left_type, row.right_type) == family
+                    and row.id not in blocked
                 ],
                 labels,
                 max_per_label=max_per_label,
@@ -351,6 +396,7 @@ async def prepare_holdout(
                     row
                     for row in challenges
                     if candidate_family(row.left_type, row.right_type) == family
+                    and row.id not in blocked
                 ],
                 labels,
                 previously_evaluated=evaluated,
@@ -362,14 +408,6 @@ async def prepare_holdout(
             challenge_sample.extend(related_sample)
             samples.extend(("candidate_threshold", label, row, family) for label, row in selected)
             samples.extend(("related_distinct", "distinct", row, family) for row in related_sample)
-        identifiers = list(
-            dict.fromkeys(
-                str(identifier)
-                for _, _, candidate, _ in samples
-                for identifier in (candidate.left_entity_id, candidate.right_entity_id)
-            )
-        )
-        attributes = await current_work_attributes(session, identifiers) if identifiers else {}
         cases = []
         for cohort, label, candidate, family in samples:
             payload, _ = await matching_input(session, candidate, attributes=attributes)
@@ -393,6 +431,10 @@ async def prepare_holdout(
         "minimum_evidence_types": policy.minimum_evidence_types,
         "required_precision": str(policy.required_evaluation_precision),
         "candidate_rows": len(candidates),
+        "current_conflict_rows": {
+            "candidate_threshold": sum(row.id in blocked for row in candidates),
+            "related_distinct": sum(row.id in blocked for row in challenges),
+        },
         "inventory": dict(inventory),
         "selected": dict(Counter(label for label, _ in selection)),
         "related_distinct": {"eligible_pairs": challenge_count, "selected": len(challenge_sample)},

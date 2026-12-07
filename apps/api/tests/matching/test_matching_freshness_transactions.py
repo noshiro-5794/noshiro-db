@@ -142,6 +142,18 @@ async def test_holdout_dry_run_and_resume_preserve_identity(
         {"id": case.candidate_id},
     )
     assert await holdout.assess(manifest, case, labels, allow_model=True) == ("input_changed", None)
+    (updated,) = await fetch(
+        session,
+        'UPDATE match_candidate SET hard_conflicts=\'[{"type":"release_year_conflict"}]\'::jsonb'
+        " WHERE id=:id RETURNING *",
+        {"id": case.candidate_id},
+    )
+    blocked_payload, _ = await service.matching_input(session, updated)
+    blocked_case = case.model_copy(update={"input_hash": inference.payload_hash(blocked_payload)})
+    assert await holdout.assess(manifest, blocked_case, labels, allow_model=True) == (
+        "current_conflict",
+        None,
+    )
     completion.assert_awaited_once()
 
 

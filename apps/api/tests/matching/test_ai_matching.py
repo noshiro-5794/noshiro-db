@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from api.contexts.matching import service
 from api.contexts.matching.domain import MatchProposal, bind_allowed, structured_sides
 from api.shared.ai import AIError
+from scripts import audit_matching_policy
 from scripts.audit_matching_policy import SourceLabels, select_holdout, select_related_challenges
 
 
@@ -59,6 +60,36 @@ def test_related_challenges_expand_source_members_and_keep_the_best_unseen_pair(
     )
     assert inventory == 1
     assert selected == [candidates[0]]
+
+
+@pytest.mark.asyncio
+async def test_holdout_excludes_currently_conflicting_pair_before_deduplication(monkeypatch):
+    a, b, c = (UUID(int=i) for i in range(1, 4))
+    same = [SimpleNamespace(lhs=a, rhs=b), SimpleNamespace(lhs=b, rhs=c)]
+    labels = SourceLabels(same, [])
+    candidate = SimpleNamespace(
+        id=UUID(int=6), left_entity_id=a, right_entity_id=b, left_type="anime", right_type="anime"
+    )
+    replacement = SimpleNamespace(
+        id=UUID(int=7), left_entity_id=b, right_entity_id=c, left_type="anime", right_type="anime"
+    )
+    rows = [candidate, replacement]
+    attributes = {
+        str(a): {"release_year": 2020},
+        str(b): {"release_year": 2026},
+        str(c): {"release_year": 2026},
+    }
+    load = AsyncMock(return_value=attributes)
+    monkeypatch.setattr(audit_matching_policy, "current_work_attributes", load)
+    blocked, _ = await audit_matching_policy.screen_current_conflicts(None, rows, labels, set())
+    assert blocked == {candidate.id}
+    assert select_holdout(
+        [row for row in rows if row.id not in blocked], labels, max_per_label=1
+    ) == (
+        {"same": 1},
+        [("same", replacement)],
+    )
+    load.assert_awaited_once_with(None, [str(a), str(b), str(c)])
 
 
 @pytest.mark.parametrize("confidence", [True, False, "NaN", "Infinity", -0.1, 1.1, None])
