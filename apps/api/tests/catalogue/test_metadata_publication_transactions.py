@@ -16,6 +16,7 @@ from api.contexts.presentation.catalogue_refresh import (
 )
 from api.contexts.presentation.detail import entity_detail
 from api.contexts.presentation.display import DisplayProposal, activate, submit
+from api.contexts.presentation.published import description as published_description
 from api.contexts.presentation.synopsis_publication import ARCHIVED_BUNDLE
 from api.contexts.presentation.work_fields import FieldChoice
 from api.db import fetch
@@ -24,6 +25,59 @@ from api.shared.ai import AIError, AIResponseFormatError
 from api.worker.anilist_import import import_media
 from api.worker.mal_import import import_anime
 from api.worker.subject_import import import_subject
+
+
+@pytest.mark.asyncio
+async def test_legacy_chinese_synopsis_cannot_count_as_japanese_publication(
+    bangumi_session, monkeypatch
+):
+    session = bangumi_session
+    await fetch(session, "UPDATE provider SET ai_usage_policy='allowed' RETURNING id", {})
+    work = await import_subject(
+        session, {"id": 996, "type": 2, "name": "Sample Work", "summary": "Travellers meet."}
+    )
+    current = await metadata_harness.evidence(session, entity_id=work, language="ja")
+    bundle = current["bundle"]
+    revision, _ = await submit(
+        session,
+        bundle=bundle,
+        proposal=DisplayProposal(
+            title_name_id=bundle["names"][0]["id"],
+            description_text="その旅は二人を引き合わせる。",
+            description_source_ids=[bundle["descriptions"][0]["id"]],
+            is_machine_generated=True,
+        ),
+        input_hash=current["input_hash"],
+        model="test",
+        prompt_version="metadata-v8",
+    )
+    assert await activate(session, entity_id=work, language="ja", revision_id=revision)
+    assert (work, "ja") in await published_synopsis_locales(session)
+    (legacy,) = await fetch(
+        session,
+        "UPDATE entity_metadata_revision SET description_text='两位朋友在旅行途中相遇。' "
+        "WHERE id=:id RETURNING *",
+        {"id": revision},
+    )
+    assert await published_description(session, members=[str(work)], current=legacy) is None
+    assert (work, "ja") not in await published_synopsis_locales(session)
+
+    @asynccontextmanager
+    async def scope():
+        yield session
+
+    monkeypatch.setattr(metadata_harness, "session_scope", scope)
+    assert (
+        await metadata_harness.generate(
+            entity_id=work,
+            language="ja",
+            run_id=uuid4(),
+            before_write=AsyncMock(),
+            publish=True,
+            allow_inference=False,
+        )
+        == "waiting_for_provider"
+    )
 
 
 @pytest.mark.asyncio

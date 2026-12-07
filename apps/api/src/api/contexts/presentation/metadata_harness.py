@@ -24,10 +24,11 @@ from api.worker.session import session_scope
 from .agent import propose_with_model
 from .bundle import build_bundle
 from .display import DisplayProposal, activate, submit, validate
+from .synopsis_language import JAPANESE_KANA, SYNOPSIS_LANGUAGE_SQL
 from .synopsis_publication import ARCHIVED_BUNDLE, recover_title, revalidate
 from .work_fields import MAX_FIELDS, FieldChoice
 
-PROMPT_VERSION = "metadata-v8"
+PROMPT_VERSION = "metadata-v9"
 MAX_VALIDATION_FAILURES = 2
 type AutomaticGenerationState = Literal["ready", "awaiting_identity", "no_eligible_identity"]
 
@@ -186,11 +187,12 @@ async def generate(
         )
         previous = await fetch(
             session,
-            """
+            f"""
             SELECT id,state,description_text<>'' AS has_synopsis FROM entity_metadata_revision
             WHERE entity_id=CAST(:id AS uuid) AND language=:language AND input_hash=:hash
               AND is_machine_generated AND state IN ('draft','approved')
               AND (NOT :synopsis_required OR description_text<>'')
+              AND {SYNOPSIS_LANGUAGE_SQL.format(prefix="")}
             ORDER BY (state='approved') DESC,id DESC LIMIT 1
             """,
             {
@@ -198,6 +200,7 @@ async def generate(
                 "language": language,
                 "hash": fingerprint,
                 "synopsis_required": synopsis_required,
+                "kana_pattern": JAPANESE_KANA,
             },
         )
         if previous:

@@ -51,7 +51,7 @@ Rules:
   details that would need an unsupported number. This applies equally to Japanese,
   Chinese, and English prose.
 - Write in the requested language; if it is empty, write in the language of the
-  descriptions you cite.
+  descriptions you cite. Use natural Japanese with kana when the locale is Japanese.
 - Do not invent facts. If the bundle does not support a detail, leave it out.
 """
 

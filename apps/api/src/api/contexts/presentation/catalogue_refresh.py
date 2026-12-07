@@ -12,6 +12,7 @@ from api.db import fetch
 from . import published
 from .bundle import build_bundle
 from .display import DisplayProposal, activate, submit
+from .synopsis_language import JAPANESE_KANA, SYNOPSIS_LANGUAGE_SQL
 
 LANGUAGES = ("zh-Hans", "ja", "en")
 type WorkFamily = Literal["anime", "visual-novel"]
@@ -81,6 +82,7 @@ async def published_synopsis_locales(session: AsyncSession) -> set[tuple[UUID, s
         JOIN entity_name name ON name.id=profile.title_name_id
         WHERE profile.is_machine_generated AND profile.state='approved'
           AND profile.description_text<>'' AND name.text=profile.title_text
+          AND {SYNOPSIS_LANGUAGE_SQL.format(prefix="profile.")}
           AND {published.CURRENT_TITLE}
           AND EXISTS (SELECT 1 FROM entity_metadata_citation WHERE revision_id=profile.id)
           AND NOT EXISTS (
@@ -89,7 +91,7 @@ async def published_synopsis_locales(session: AsyncSession) -> set[tuple[UUID, s
             WHERE citation.revision_id=profile.id AND current_description.text IS NULL
           )
         """,
-        {},
+        {"kana_pattern": JAPANESE_KANA},
     )
     return {(row.entity_id, row.language) for row in covered}
 

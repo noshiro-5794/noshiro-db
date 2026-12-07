@@ -16,6 +16,11 @@ from api.contexts.identity.resolution import cluster_ids, resolve
 from api.db import fetch
 
 from .bundle import build_bundle
+from .synopsis_language import (
+    JAPANESE_KANA,
+    SYNOPSIS_LANGUAGE_SQL,
+    passes_japanese_script_check,
+)
 from .work_fields import MAX_FIELDS, FieldChoice, save_choices
 
 MAX_DESCRIPTION_CHARS = 2000
@@ -122,9 +127,14 @@ def validate(bundle: dict[str, Any], proposal: DisplayProposal, *, language: str
 
     if language and proposal.description_text:
         first = language.split("-")[0].lower()
-        if first in CJK and not re.search(
-            r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]", proposal.description_text
-        ):
+        wrong_japanese_script = proposal.is_machine_generated and not passes_japanese_script_check(
+            language, proposal.description_text
+        )
+        missing_cjk = first in CJK and not re.search(
+            r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]",
+            unicodedata.normalize("NFKC", proposal.description_text),
+        )
+        if wrong_japanese_script or missing_cjk:
             errors.append("description does not look like the requested language")
     return errors
 
@@ -246,13 +256,19 @@ async def activate(
     )
     draft = await fetch(
         session,
-        """
+        f"""
         SELECT id, is_machine_generated, input_hash, bundle_version FROM entity_metadata_revision
         WHERE entity_id = :entity AND language = :language AND id = :revision
           AND state = 'draft'
+          AND (NOT is_machine_generated OR {SYNOPSIS_LANGUAGE_SQL.format(prefix="")})
         FOR UPDATE
         """,
-        {"entity": entity_id, "language": language, "revision": revision_id},
+        {
+            "entity": entity_id,
+            "language": language,
+            "revision": revision_id,
+            "kana_pattern": JAPANESE_KANA,
+        },
     )
     if not draft or await resolve(session, entity_id) != entity_id:
         return None

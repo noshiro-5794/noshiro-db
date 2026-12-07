@@ -310,6 +310,8 @@ Cloud reply field choices are resolved to eligible source rows before
 validation. A repeated field key keeps the first eligible choice. An unknown
 title falls back to the source title selection, and an unknown cover is
 dropped. Synopsis citations remain subject to the normal publication checks.
+Japanese AI synopses must contain kana. A legacy revision that fails this
+check cannot fill the Japanese publication slot or satisfy draft reuse.
 
 Synopsis placeholders such as punctuation-only descriptions and `N/A` stay in
 the source archive. The display generator and citation checks treat them as missing.
