@@ -12,6 +12,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.contexts.matching import catalogue_reconciliation
+from api.contexts.matching.episode_reconciliation import reconcile as reconcile_episodes
 from api.contexts.synchronization import campaigns
 from api.db import fetch
 from api.shared.dispatch import SYNC_TASK, publish
@@ -138,7 +139,9 @@ async def reconcile_signatures(*, apply: bool) -> dict[str, Any]:
             results[outcome] += 1
             if checked % 100 == 0:
                 logger.info("Checked %s source signatures: %s", checked, dict(results))
-    return {"candidates": len(pairs), "results": dict(results)}
+    async with session_scope() as session:
+        episodes = await reconcile_episodes(session, apply=apply)
+    return {"candidates": len(pairs), "results": dict(results), "episode_coverage": episodes}
 
 
 @shared_task(  # type: ignore[untyped-decorator]
