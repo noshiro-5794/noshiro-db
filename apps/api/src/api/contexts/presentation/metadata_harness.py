@@ -27,7 +27,7 @@ from .display import DisplayProposal, activate, submit, validate
 from .synopsis_publication import ARCHIVED_BUNDLE, recover_title, revalidate
 from .work_fields import MAX_FIELDS, FieldChoice
 
-PROMPT_VERSION = "metadata-v7"
+PROMPT_VERSION = "metadata-v8"
 MAX_VALIDATION_FAILURES = 2
 type AutomaticGenerationState = Literal["ready", "awaiting_identity", "no_eligible_identity"]
 

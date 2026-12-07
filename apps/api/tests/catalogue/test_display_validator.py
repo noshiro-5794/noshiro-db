@@ -73,6 +73,44 @@ async def test_model_fields_resolve_to_their_original_evidence(monkeypatch) -> N
 
 
 @pytest.mark.asyncio
+async def test_model_metadata_repairs_field_choices_without_rewriting_synopsis(monkeypatch) -> None:
+    data = bundle()
+    data["ai_evidence"] = True
+    observation = "00000000-0000-0000-0000-000000000002"
+    evidence_ids = [f"00000000-0000-0000-0000-{index:012}:{observation}:-1" for index in range(3)]
+    data["fields"] = [
+        {"id": evidence_ids[0], "key": "director"},
+        {"id": evidence_ids[1], "key": "director"},
+        {"id": evidence_ids[2], "key": "music"},
+    ]
+    reply = {
+        "title_name_id": 999,
+        "cover_asset_id": "missing",
+        "description": "A rewritten premise.",
+        "description_source_ids": [10],
+        "fields": [
+            {"field_id": 1, "label": " Director "},
+            {"field_id": 2, "label": "Another director"},
+            {"field_id": 3, "label": "  "},
+            {"field_id": 9, "label": "Unavailable"},
+        ],
+    }
+    monkeypatch.setattr(agent, "complete_json", AsyncMock(return_value=(reply, {})))
+    proposal, _ = await agent.propose_with_model(data)
+    assert proposal.title_name_id == 1
+    assert proposal.cover_asset_id is None
+    assert [(field.evidence_id, field.label) for field in proposal.fields] == [
+        (evidence_ids[0], "Director")
+    ]
+    assert proposal.description_text == reply["description"]
+    assert validate(data, proposal) == []
+
+    reply["description_source_ids"] = [404]
+    proposal, _ = await agent.propose_with_model(data)
+    assert validate(data, proposal) == ["description cites unknown rows: [404]"]
+
+
+@pytest.mark.asyncio
 async def test_bad_model_field_shape_keeps_token_usage(monkeypatch) -> None:
     data = bundle()
     data["ai_evidence"] = True
