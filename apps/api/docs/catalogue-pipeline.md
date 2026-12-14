@@ -203,7 +203,10 @@ Use `--prepare-holdout FILE` to select reproducible examples before inference.
 The inventory counts source-attested same and distinct pairs that pass the
 current candidate thresholds, alongside unlabelled pairs. The manifest
 deduplicates independently linked identities and excludes previously
-evaluated pairs. It records the candidate, label and input fingerprint for
+evaluated pairs. Source replays made without a stored candidate also reserve
+the corresponding pair. These diagnostic requests record both source entity
+IDs in the inference metadata and never qualify a production policy. The
+manifest records the candidate, label and input fingerprint for
 each example using the current candidate
 version, prompt, model and policy thresholds. Preparing a manifest does not
 call the model or enable automatic binding.
