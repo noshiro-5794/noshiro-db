@@ -94,7 +94,7 @@ WHERE relation.relation_type='same-season' AND relation.qualifiers ? 'episode_co
 PREDICTIONS = """
 SELECT c.left_entity_id AS lhs,c.right_entity_id AS rhs,c.policy_version,r.prompt_version,r.model,
        p.payload->>'decision' AS decision,
-       (p.confidence>=:score AND c.score>=:score AND c.runner_up_margin>=:margin
+       (p.confidence>=:confidence AND c.score>=:score AND c.runner_up_margin>=:margin
          AND c.hard_conflicts='[]'::jsonb AND c.id IN (SELECT candidate_id FROM enough_evidence)
        ) AS passes_numeric_gate
 FROM ai_proposal p JOIN ai_run r ON r.id=p.run_id
@@ -336,7 +336,8 @@ async def prepare_holdout(
         (policy,) = await fetch(
             session,
             """
-            SELECT minimum_score,minimum_margin,minimum_evidence_types,required_evaluation_precision
+            SELECT minimum_score,minimum_model_confidence,minimum_margin,
+                   minimum_evidence_types,required_evaluation_precision
             FROM ai_policy WHERE use_case='entity_matching'
             """,
             {},
@@ -427,6 +428,7 @@ async def prepare_holdout(
         "model": settings.ai_model,
         "work_family": work_family,
         "minimum_score": str(policy.minimum_score),
+        "minimum_model_confidence": str(policy.minimum_model_confidence),
         "minimum_margin": str(policy.minimum_margin),
         "minimum_evidence_types": policy.minimum_evidence_types,
         "required_precision": str(policy.required_evaluation_precision),
@@ -451,7 +453,8 @@ async def audit(prompt: str | None) -> dict[str, Any]:
         rows = await fetch(
             session,
             """
-            SELECT minimum_score,minimum_margin,minimum_evidence_types,required_evaluation_precision
+            SELECT minimum_score,minimum_model_confidence,minimum_margin,
+                   minimum_evidence_types,required_evaluation_precision
             FROM ai_policy WHERE use_case='entity_matching'
             """,
             {},
@@ -470,6 +473,7 @@ async def audit(prompt: str | None) -> dict[str, Any]:
             + PREDICTIONS,
             {
                 "score": policy.minimum_score,
+                "confidence": policy.minimum_model_confidence,
                 "margin": policy.minimum_margin,
                 "evidence_types": policy.minimum_evidence_types,
                 "prompt": prompt,

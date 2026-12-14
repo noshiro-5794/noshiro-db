@@ -248,7 +248,7 @@ async def apply_proposals(
             proposal.policy_version != policy.policy_version
             or proposal.prompt_version != PROMPT_VERSION
             or proposal.score < policy.minimum_score
-            or proposal.confidence < policy.minimum_score
+            or proposal.confidence < policy.minimum_model_confidence
             or proposal.runner_up_margin < policy.minimum_margin
             or proposal.evidence_types < policy.minimum_evidence_types
         ):
