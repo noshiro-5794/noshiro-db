@@ -62,6 +62,32 @@ async def test_expired_catalogue_lease_cannot_acknowledge_retried_work(integrati
 
 
 @pytest.mark.asyncio
+async def test_match_queue_reserves_incremental_work_then_serves_oldest_due(bangumi_session):
+    session = bangumi_session
+    work = await import_subject(session, {"id": 148, "type": 2, "name": "Queue fairness"})
+    await catalogue_changes.new_work(session, work)
+    assert await catalogue_changes.defer_metadata_backfill(session, work, uuid4())
+    await fetch(
+        session,
+        "UPDATE catalogue_change SET available_at=now()-interval '1 day' "
+        "WHERE trigger='metadata_backfill' RETURNING id",
+        {},
+    )
+    await fetch(
+        session,
+        "INSERT INTO catalogue_change(entity_id,trigger,event_key,phase) "
+        "VALUES (:id,'quarter_exit','2026Q3','match') RETURNING id",
+        {"id": work},
+    )
+    first = await catalogue_changes.claim(session, phase="match", prefer_incremental_match=True)
+    assert first and first.trigger == "quarter_exit"
+    second = await catalogue_changes.claim(session, phase="match")
+    assert second and second.trigger == "metadata_backfill"
+    third = await catalogue_changes.claim(session, phase="match")
+    assert third and third.trigger == "new_work"
+
+
+@pytest.mark.asyncio
 async def test_display_queue_reserves_a_slot_for_recent_identity_changes(bangumi_session):
     session = bangumi_session
     work = await import_subject(session, {"id": 147, "type": 2, "name": "Recent Work"})

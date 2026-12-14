@@ -257,7 +257,10 @@ async def test_refreshed_evidence_replaces_shadow_proposal_and_reuses_identical_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("variant", ["bind", "abstain", "changed", "shadow", "coverage_conflict"])
+@pytest.mark.parametrize(
+    "variant",
+    ["bind", "abstain", "changed", "shadow", "coverage_conflict", "first_review", "disabled"],
+)
 async def test_backfill_resumes_with_current_cached_inference_after_policy_approval(
     bangumi_session, register_provider, monkeypatch, variant
 ):
@@ -310,6 +313,31 @@ async def test_backfill_resumes_with_current_cached_inference_after_policy_appro
         )
     )
     monkeypatch.setattr(service, "complete_json", model)
+    if variant in {"first_review", "disabled"}:
+        if variant == "disabled":
+            await fetch(session, "UPDATE ai_policy SET is_enabled=false RETURNING id", {})
+        monkeypatch.setattr(
+            catalogue_tasks, "settings", SimpleNamespace(ai_base_url="test", ai_api_key="test")
+        )
+        monkeypatch.setattr(catalogue_tasks, "provider_available", AsyncMock(return_value=True))
+        assert await catalogue_changes.defer_metadata_backfill(session, source, uuid4())
+        for _ in range(2):
+            change = await catalogue_changes.claim(
+                session, phase="match", trigger="metadata_backfill"
+            )
+            assert change is not None
+            await catalogue_tasks.process(change)
+            rows = await fetch(
+                session,
+                "UPDATE catalogue_change SET available_at=now() "
+                "WHERE id=:id AND phase='match' RETURNING id",
+                {"id": change.id},
+            )
+            assert rows
+        assert model.await_count == int(variant == "first_review")
+        assert not await fetch(session, "SELECT id FROM candidate_decision", {})
+        assert await resolve(session, source) != await resolve(session, outside)
+        return
     proposal_id = await service.evaluate(identifier, shadow_only=True)
     assert proposal_id
     if variant == "changed":

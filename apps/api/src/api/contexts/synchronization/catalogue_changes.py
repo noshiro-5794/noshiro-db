@@ -143,6 +143,7 @@ async def claim(
     phase: Phase | None = None,
     trigger: Trigger | None = None,
     prefer_fresh_display: bool = False,
+    prefer_incremental_match: bool = False,
 ) -> Change | None:
     rows = await fetch(
         session,
@@ -153,13 +154,15 @@ async def claim(
               AND (CAST(:phase AS text) IS NULL OR phase=:phase)
               AND (CAST(:trigger AS text) IS NULL OR trigger=:trigger)
               AND (lease_until IS NULL OR lease_until<=now())
-            ORDER BY (phase='display') DESC,(trigger='quarter_exit') DESC,
+            ORDER BY (phase='display') DESC,
+                (:incremental AND phase='match' AND trigger<>'metadata_backfill') DESC,
+                (trigger='quarter_exit' AND (phase<>'match' OR :incremental)) DESC,
                 (:prefer_fresh AND phase='display' AND attempts=0 AND (
                     trigger='new_work' OR (
                         trigger='identity_change' AND created_at>now()-interval '2 hours'
                     )
                 )) DESC,
-                (phase='match' AND trigger='metadata_backfill'),available_at,id
+                available_at,id
             LIMIT 1 FOR UPDATE SKIP LOCKED
         )
         UPDATE catalogue_change change
@@ -168,7 +171,12 @@ async def claim(
         RETURNING change.id,change.entity_id,change.phase,change.lease_token,change.attempts,
             change.trigger,change.created_at
         """,
-        {"phase": phase, "trigger": trigger, "prefer_fresh": prefer_fresh_display},
+        {
+            "phase": phase,
+            "trigger": trigger,
+            "prefer_fresh": prefer_fresh_display,
+            "incremental": prefer_incremental_match,
+        },
     )
     return Change(*rows[0]) if rows else None
 

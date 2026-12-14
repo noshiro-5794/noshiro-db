@@ -450,9 +450,17 @@ lease and source evidence.
 The backfill uses the same check. It re-resolves both sides of pending comparisons
 and ignores candidates within a single identity, candidates with incompatible
 source coverage, explicit distinct-work relationships and weak title matches.
-When automatic matching passes its evaluation gate, each historical work can
-evaluate one qualifying counterpart per retry. The matcher can reuse a current
-saved proposal during provider downtime. It rechecks the current input,
+Each scheduled matching batch prioritizes an incremental or quarter-exit event
+in its first slot, then takes the oldest due events across all triggers.
+Unresolved incremental work backs off from one to six hours. Historical work
+backs off to one day. This keeps repeated discovery from starving the backfill.
+
+An enabled policy can collect shadow proposals before it qualifies for binding.
+Historical comparisons require current titles on both sides, sufficient evidence
+types and comparable dates or episode counts. Each historical event can request
+one new comparison per retry. Shadow proposals never change identities. Once
+the evaluation passes and shadow mode ends, workers reconsider current cached
+proposals against the active thresholds, even during provider downtime. It rechecks the current input,
 identity groups, and user library conflicts before binding the records.
 An uncertain model result keeps the comparison open for future evidence.
 The display phase rechecks the identity and evidence before publishing each
