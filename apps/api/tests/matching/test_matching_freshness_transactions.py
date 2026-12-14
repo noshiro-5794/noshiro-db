@@ -28,7 +28,7 @@ from scripts.audit_matching_policy import EVALUATED_PAIRS, SourceLabels
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "source_relation", ["ALTERNATIVE", "PARENT", "SUMMARY", "FULL_STORY", "fan"]
+    "source_relation", ["ALTERNATIVE", "PARENT", "SUMMARY", "FULL_STORY", "fan", "orig"]
 )
 async def test_current_typed_relationship_excludes_identity_counterpart(
     bangumi_session, register_provider, source_relation

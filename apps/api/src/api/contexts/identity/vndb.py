@@ -9,33 +9,66 @@ from urllib.parse import urlparse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.contexts.index import resolution
+from api.contexts.matching.distinct_works import explicitly_distinct
 from api.db import fetch
 
 POLICY = "official-cross-id-v1"
 
 
+CURRENT_REFERENCES = """
+    SELECT DISTINCT f.entity_id, current.observation_id, f.value #>> '{}' AS vndb_id
+    FROM predicate p JOIN fact f ON f.predicate_id=p.id
+    JOIN fact_evidence ev ON ev.fact_id=f.id
+    JOIN provider_current_observation current ON current.observation_id=ev.observation_id
+    JOIN provider_record r ON r.id=current.provider_record_id AND r.status='active'
+    JOIN entity_representation rep ON rep.provider_record_id=r.id AND rep.entity_id=f.entity_id
+      AND rep.is_active
+    JOIN provider_namespace n ON n.id=r.namespace_id AND n.slug='subject'
+    JOIN provider src ON src.id=n.provider_id AND src.slug='bangumi'
+    WHERE p.slug='external-id-vndb' AND f.status<>'rejected' AND NOT f.is_machine_generated
+      AND current.schema_name='index.work'
+"""
+
+
 async def reconcile(session: AsyncSession, entity_id: Any, vndb_id: str) -> Any:
     rows = await fetch(
         session,
-        """
-        SELECT DISTINCT f.entity_id, o.id AS observation_id
-        FROM fact AS f JOIN predicate AS p ON p.id=f.predicate_id
-        JOIN fact_evidence AS e ON e.fact_id=f.id
-        JOIN provider_observation AS o ON o.id=e.observation_id
-        JOIN provider_record AS r ON r.id=o.provider_record_id
-        JOIN provider_namespace AS ns ON ns.id=r.namespace_id
-        JOIN provider AS source ON source.id=ns.provider_id
-        JOIN provider_current_observation AS current
-          ON current.observation_id=o.id AND current.provider_record_id=r.id
-        WHERE p.slug='external-id-vndb' AND f.value=CAST(:value AS jsonb)
-          AND source.slug='bangumi' AND r.status='active'
-        ORDER BY f.entity_id, o.id
-        """,
+        CURRENT_REFERENCES + " AND f.value=CAST(:value AS jsonb)",
         {"value": json.dumps(vndb_id.lower())},
     )
-    for row in rows:
+    if len(rows) == 1:
+        row = rows[0]
         await bind_pair(session, row.entity_id, entity_id, row.observation_id, vndb_id.lower())
     return await resolution.resolve(session, entity_id)
+
+
+async def unique_reference(
+    session: AsyncSession, bangumi_id: Any, vndb_id: Any, observation_id: Any, external_id: str
+) -> bool:
+    """Require a single current reference and disjoint provider coverage."""
+    references = await fetch(
+        session,
+        CURRENT_REFERENCES + " AND (f.entity_id=:source OR f.value=CAST(:value AS jsonb))",
+        {"source": bangumi_id, "value": json.dumps(external_id)},
+    )
+    if len(references) != 1 or tuple(references[0]) != (bangumi_id, observation_id, external_id):
+        return False
+    left = await resolution.cluster_ids(session, bangumi_id)
+    right = await resolution.cluster_ids(session, vndb_id)
+    if left & right or await explicitly_distinct(session, left=left, right=right):
+        return False
+    conflicts = await fetch(
+        session,
+        """
+        SELECT 1 FROM entity_representation rep
+        JOIN provider_record r ON r.id=rep.provider_record_id AND r.status='active'
+        JOIN provider_namespace n ON n.id=r.namespace_id
+        WHERE rep.is_active AND rep.entity_id=ANY(:members)
+        GROUP BY n.provider_id HAVING count(DISTINCT r.id)>1 LIMIT 1
+        """,
+        {"members": list(left | right)},
+    )
+    return not conflicts
 
 
 async def bind_pair(
@@ -58,6 +91,10 @@ async def bind_pair(
         and left.work_type in {"galgame", "game"}
         and right.work_type == "galgame"
     )
+    if compatible and not await unique_reference(
+        session, bangumi_id, vndb_id, observation_id, external_id
+    ):
+        return
     a, b = sorted((bangumi_root, vndb_root), key=str)
     candidate = (
         await fetch(
@@ -163,7 +200,8 @@ async def observe_bangumi(
 ) -> Any:
     from api.contexts.ingestion.facts import record_fact
 
-    for external_id, pointer in sorted(set(extract_ids(payload))):
+    references = sorted(set(extract_ids(payload)))
+    for external_id, pointer in references:
         await record_fact(
             session,
             entity_id=entity_id,
@@ -174,6 +212,9 @@ async def observe_bangumi(
             value_type="string",
             json_pointer=pointer,
         )
+    identifiers = {value for value, _ in references}
+    if len(identifiers) == 1:
+        (external_id,) = identifiers
         matches = await fetch(
             session,
             """
@@ -182,10 +223,10 @@ async def observe_bangumi(
             JOIN provider_namespace AS ns ON ns.id=p.namespace_id
             JOIN provider AS source ON source.id=ns.provider_id
             WHERE source.slug='vndb' AND ns.slug='vn' AND p.external_id=:id
-              AND p.status='active' AND r.is_active ORDER BY r.created_at, r.id LIMIT 1
+              AND p.status='active' AND r.is_active LIMIT 2
             """,
             {"id": external_id},
         )
-        if matches:
+        if len(matches) == 1:
             await bind_pair(session, entity_id, matches[0].entity_id, observation_id, external_id)
     return await resolution.resolve(session, entity_id)

@@ -237,6 +237,12 @@ model, prompt, candidate policy and thresholds. Anime with conflicting episode
 coverage is held for source reconciliation. The evaluator leaves the production
 policy and work identities unchanged.
 
+Bangumi references to VNDB qualify as identity evidence only when the current
+records identify one work in each direction. Multiple versions may point to
+the same VNDB entry. Keep all their references and withhold new bindings when
+a reference is ambiguous. A source-backed original-version relationship also
+distinguishes works. Existing memberships remain available for separate review.
+
 Candidate similarity (`minimum_score`) controls retrieval eligibility. Model
 confidence (`minimum_model_confidence`) applies to the proposed bind. The
 migration preserves both cutoffs at their original values. Changing either
