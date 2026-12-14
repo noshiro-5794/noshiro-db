@@ -14,6 +14,7 @@ from api.contexts.matching.episode_coverage import reconcile_dated_releases
 from api.contexts.matching.episode_sequences import reconcile_sequences
 from api.contexts.matching.episode_spans import reconcile_spans
 from api.db import fetch
+from api.shared.inference import close_replaced_catalogue_runs
 from api.worker import jobs
 from api.worker.runtime import run
 from api.worker.session import session_scope
@@ -36,7 +37,8 @@ async def _scan_stale_sync_jobs() -> dict[str, int]:
                 ),
                 current_label="Lease expired",
             )
-    return {"stale_jobs": len(stale)}
+        recovered = await close_replaced_catalogue_runs(session)
+    return {"stale_jobs": len(stale), "superseded_attempts": recovered}
 
 
 @shared_task(  # type: ignore[untyped-decorator]
