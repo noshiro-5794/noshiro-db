@@ -53,12 +53,11 @@ WITH signature_matches AS (
     JOIN provider provider ON provider.id=n.provider_id AND provider.slug='anilist'
     WHERE p.slug='anilist-id-mal' AND f.value#>>'{}' ~ '^[0-9]+$'
 ), unique_mal AS (
-    SELECT lhs,mal_id FROM official_mal refs
-    WHERE NOT EXISTS (
-        SELECT 1 FROM official_mal other
-        WHERE (other.mal_id=refs.mal_id AND other.lhs<>refs.lhs)
-           OR (other.lhs=refs.lhs AND other.mal_id<>refs.mal_id)
-    )
+    SELECT lhs,mal_id FROM (
+        SELECT lhs,mal_id,count(*) OVER (PARTITION BY lhs) AS ids_per_work,
+               count(*) OVER (PARTITION BY mal_id) AS works_per_id
+        FROM official_mal
+    ) refs WHERE ids_per_work=1 AND works_per_id=1
 ), official_matches AS (
     SELECT DISTINCT match.lhs,e.entity_id AS rhs
     FROM unique_mal match
@@ -171,6 +170,13 @@ FROM ai_run r JOIN match_candidate c ON c.id=CASE
   WHEN pg_input_is_valid(r.input_metadata->>'candidate_id', 'uuid')
   THEN (r.input_metadata->>'candidate_id')::uuid END
 WHERE r.use_case IN ('entity_matching','entity_matching_evaluation') AND r.status='succeeded'
+UNION
+SELECT (input_metadata->>'source_entity_id')::uuid,(input_metadata->>'target_entity_id')::uuid
+FROM ai_run
+WHERE use_case='entity_matching_evaluation' AND status='succeeded'
+  AND input_metadata ? 'source_replay'
+  AND pg_input_is_valid(input_metadata->>'source_entity_id','uuid')
+  AND pg_input_is_valid(input_metadata->>'target_entity_id','uuid')
 """
 
 

@@ -23,7 +23,7 @@ from api.worker.mal_import import import_anime
 from api.worker.subject_import import import_subject
 from api.worker.tasks import catalogue_changes as catalogue_tasks
 from scripts import evaluate_matching_holdout as holdout
-from scripts.audit_matching_policy import SourceLabels
+from scripts.audit_matching_policy import EVALUATED_PAIRS, SourceLabels
 
 
 @pytest.mark.asyncio
@@ -499,3 +499,26 @@ async def test_candidate_lookup_uses_current_names_and_checks_each_provider_pair
     assert other["skipped_processed"] == 0
     assert [row["target_entity"] for row in other["pairs"]] == [str(mal)]
     assert other["candidates_created"] == 1
+
+
+@pytest.mark.asyncio
+async def test_source_replay_reserves_pair_without_creating_candidate(integration_session):
+    session = integration_session
+    source, target = uuid4(), uuid4()
+    for target_id in (str(target), "invalid"):
+        run = await inference.create_run(
+            session,
+            payload={"target": target_id},
+            use_case="entity_matching_evaluation",
+            prompt_version="test",
+            metadata={
+                "source_replay": "fixture",
+                "source_entity_id": str(source),
+                "target_entity_id": target_id,
+            },
+        )
+        await inference.store_result(session, run, {"decision": "abstain"}, {})
+    pairs = await fetch(session, EVALUATED_PAIRS, {})
+    assert [(r.left_entity_id, r.right_entity_id) for r in pairs if r.left_entity_id == source] == [
+        (source, target)
+    ]
