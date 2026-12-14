@@ -82,11 +82,11 @@ async def automatic_policy_ready(session: AsyncSession, policy: Any, version: st
     )
 
 
-async def active_automatic_policy(session: AsyncSession) -> Any | None:
+async def enabled_policy(session: AsyncSession) -> Any | None:
     rows = await fetch(
         session, "SELECT * FROM ai_policy WHERE use_case=:use_case", {"use_case": USE_CASE}
     )
-    if rows and await automatic_policy_ready(session, rows[0], rows[0].policy_version):
+    if rows and rows[0].is_enabled:
         return rows[0]
     return None
 

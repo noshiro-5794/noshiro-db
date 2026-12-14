@@ -16,7 +16,12 @@ from api.contexts.matching.catalogue_candidates import (
     GAME_SOURCES,
     pending_counterparts,
 )
-from api.contexts.matching.service import active_automatic_policy, evaluate
+from api.contexts.matching.service import (
+    automatic_policy_ready,
+    enabled_policy,
+    evaluate,
+    matching_input,
+)
 from api.contexts.presentation.catalogue_refresh import LANGUAGES, existing_synopsis_locales
 from api.contexts.presentation.metadata_harness import (
     MetadataInProgress,
@@ -155,16 +160,39 @@ async def refresh(change: changes.Change, members: set[UUID]) -> None:
         )
 
 
+async def reviewable_backfill(session: AsyncSession, pending: list[Any], policy: Any) -> list[Any]:
+    """Only spend a shadow request on comparable, current evidence."""
+    reviewable = []
+    for row in pending:
+        if row.policy_version != policy.policy_version:
+            continue
+        candidates = await fetch(
+            session,
+            "SELECT * FROM match_candidate WHERE id=:id AND status='pending'",
+            {"id": row.id},
+        )
+        if not candidates:
+            continue
+        payload, evidence_types = await matching_input(session, candidates[0])
+        if payload["hard_conflicts"] or evidence_types < policy.minimum_evidence_types:
+            continue
+        if not payload["left_work"]["names"] or not payload["right_work"]["names"]:
+            continue
+        comparison = payload["comparison"]
+        if (
+            comparison["has_release_date_on_both_sides"]
+            or comparison["episode_count_delta"] is not None
+        ):
+            reviewable.append(row)
+    return reviewable
+
+
 async def match(change: changes.Change, root: UUID, members: set[UUID], work_type: str) -> None:
     backfill = change.trigger == "metadata_backfill"
     async with session_scope() as session:
         await changes.own(session, change)
         if backfill and await ready_for_automatic_generation(session, root):
             await changes.finish_phase(session, change, following="display")
-            return
-        policy = await active_automatic_policy(session)
-        if backfill and policy is None:
-            await defer_identity(session, change)
             return
         if not backfill:
             await discover(session, members, work_type)
@@ -175,27 +203,31 @@ async def match(change: changes.Change, root: UUID, members: set[UUID], work_typ
             else:
                 await changes.finish_phase(session, change, following="display")
             return
-    allow_inference = (
-        bool(settings.ai_base_url and settings.ai_api_key) and await provider_available()
-    )
-    if policy is not None:
-        eligible = [
-            row
-            for row in pending
-            if row.policy_version == policy.policy_version
-            and row.score >= policy.minimum_score
-            and row.runner_up_margin >= policy.minimum_margin
-        ]
-        uncached = []
-        for candidate in eligible:
-            if not await evaluate(str(candidate.id), allow_inference=False):
-                uncached.append(candidate)
-        if allow_inference:
-            for candidate in uncached[: 1 if backfill else 3]:
-                await evaluate(str(candidate.id))
-    elif allow_inference:
-        for candidate in [row for row in pending if not row.evaluated][:3]:
-            await evaluate(str(candidate.id))
+        policy = await enabled_policy(session)
+        if policy is None:
+            await defer_identity(session, change)
+            return
+        automatic = await automatic_policy_ready(session, policy, policy.policy_version)
+        if automatic:
+            eligible = [
+                row
+                for row in pending
+                if row.policy_version == policy.policy_version
+                and row.score >= policy.minimum_score
+                and row.runner_up_margin >= policy.minimum_margin
+            ]
+        elif backfill:
+            eligible = await reviewable_backfill(session, pending, policy)
+        else:
+            eligible = [row for row in pending if row.policy_version == policy.policy_version]
+
+    uncached = []
+    for candidate in eligible:
+        if not await evaluate(str(candidate.id), shadow_only=not automatic, allow_inference=False):
+            uncached.append(candidate)
+    if uncached and settings.ai_base_url and settings.ai_api_key and await provider_available():
+        for candidate in uncached[: 1 if backfill else 3]:
+            await evaluate(str(candidate.id), shadow_only=not automatic)
     async with session_scope() as session:
         current = await resolve(session, change.entity_id)
         settled = current is not None and (
@@ -219,7 +251,7 @@ async def defer_identity(session: AsyncSession, change: changes.Change) -> None:
         note="Awaiting identity decisions",
         delay=min(86400, 3600 * (2 ** min(change.attempts, 5)))
         if change.trigger == "metadata_backfill"
-        else 3600,
+        else min(21600, 3600 * (2 ** min(change.attempts, 3))),
     )
 
 
@@ -371,6 +403,7 @@ async def cycle(
                 phase=phase,
                 trigger=trigger,
                 prefer_fresh_display=index == 0 and phase == "display",
+                prefer_incremental_match=index == 0 and phase == "match" and limit > 1,
             )
         if not change:
             break
