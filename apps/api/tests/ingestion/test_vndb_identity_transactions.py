@@ -71,7 +71,10 @@ async def test_explicit_current_identifier_binds_once_and_keeps_source_represent
     bangumi_id, _ = await bangumi_reference(session)
     entity_id = await import_batch(session, "v1", VNDBImportBatch(work={"id": "v1", "title": "VN"}))
     assert await resolution.resolve(session, bangumi_id) == entity_id
-    assert [tuple(r) for r in await fetch(session, VNDB_MATCHES, {})] == [(bangumi_id, entity_id)]
+    (reference,) = await fetch(session, VNDB_MATCHES, {})
+    assert reference.lhs == bangumi_id
+    assert reference.rhs != bangumi_id
+    assert await resolution.resolve(session, reference.rhs) == entity_id
     assert (
         await import_batch(session, "v1", VNDBImportBatch(work={"id": "v1", "title": "VN"}))
         == entity_id

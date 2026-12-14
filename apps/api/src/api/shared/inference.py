@@ -147,3 +147,37 @@ async def store_result(
             "model": model,
         },
     )
+
+
+async def close_replaced_catalogue_runs(session: AsyncSession) -> int:
+    """Close expired attempts only after a matching retry has completed successfully."""
+    rows = await fetch(
+        session,
+        """
+        WITH expired AS (
+          UPDATE ai_run old SET status='failed',error=:reason,finished_at=now()
+          WHERE old.status='running' AND old.use_case IN ('entity_matching','metadata_draft')
+            AND old.created_at < now()-interval '15 minutes'
+            AND EXISTS (
+              SELECT 1 FROM ai_run retry
+              WHERE retry.input_hash=old.input_hash AND retry.status='succeeded'
+                AND retry.use_case=old.use_case AND retry.model=old.model
+                AND retry.prompt_version=old.prompt_version AND retry.provider=old.provider
+                AND retry.created_at>old.created_at
+            )
+          RETURNING old.id,old.agent_step_id
+        ), closed_steps AS (
+          UPDATE agent_step step SET status='failed',error=:reason,finished_at=now()
+          WHERE step.id IN (SELECT agent_step_id FROM expired) AND step.status='running'
+            AND NOT EXISTS (
+              SELECT 1 FROM ai_run other WHERE other.agent_step_id=step.id
+                AND other.status IN ('running','succeeded')
+                AND other.id NOT IN (SELECT id FROM expired)
+            )
+          RETURNING step.id
+        )
+        SELECT id FROM expired
+        """,
+        {"reason": "Inference lease expired. A later attempt completed with the same input."},
+    )
+    return len(rows)
