@@ -8,7 +8,9 @@ from api.contexts.ingestion import entities, facts, records
 from api.contexts.ingestion import observations as ingestion
 from api.db import fetch
 from api.integrations.providers.vndb import VNDBImportBatch
+from api.worker.subject_import import import_subject
 from api.worker.vndb_import import import_batch
+from scripts.audit_matching_policy import VNDB_MATCHES
 
 
 async def bangumi_reference(session, work_type="game"):
@@ -69,6 +71,7 @@ async def test_explicit_current_identifier_binds_once_and_keeps_source_represent
     bangumi_id, _ = await bangumi_reference(session)
     entity_id = await import_batch(session, "v1", VNDBImportBatch(work={"id": "v1", "title": "VN"}))
     assert await resolution.resolve(session, bangumi_id) == entity_id
+    assert [tuple(r) for r in await fetch(session, VNDB_MATCHES, {})] == [(bangumi_id, entity_id)]
     assert (
         await import_batch(session, "v1", VNDBImportBatch(work={"id": "v1", "title": "VN"}))
         == entity_id
@@ -127,3 +130,47 @@ async def test_refused_identity_merge_falls_back_to_one_durable_abstention(
     assert await vndb.reconcile(session, entity_id, "v1") == entity_id
     decisions = await fetch(session, "SELECT outcome FROM candidate_decision", {})
     assert [row.outcome for row in decisions] == ["abstain"]
+
+
+def subject(identifier, *links):
+    return {
+        "id": identifier,
+        "type": 4,
+        "meta_tags": ["galgame"],
+        "name": f"Game {identifier}",
+        "infobox": [{"key": "VNDB", "value": f"https://vndb.org/{link}"} for link in links],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vndb_first", [False, True])
+async def test_shared_identifier_cannot_collapse_two_bangumi_works(
+    vndb_session, register_provider, vndb_first
+):
+    session = vndb_session
+    await register_provider("bangumi", "Bangumi")
+    batch = VNDBImportBatch(work={"id": "v17", "title": "Game"})
+    if vndb_first:
+        await import_batch(session, "v17", batch)
+    a = await import_subject(session, subject(111, "v17"))
+    b = await import_subject(session, subject(112, "v17"))
+    await import_batch(session, "v17", batch)
+    assert await resolution.resolve(session, a) != await resolution.resolve(session, b)
+    assert not await fetch(session, VNDB_MATCHES, {})
+    assert len(
+        await fetch(session, "SELECT id FROM entity_identity_membership WHERE is_active", {})
+    ) == int(vndb_first)
+
+
+@pytest.mark.asyncio
+async def test_multiple_identifiers_are_retained_without_binding_or_labelling(
+    vndb_session, register_provider
+):
+    session = vndb_session
+    await register_provider("bangumi", "Bangumi")
+    await import_batch(session, "v1", VNDBImportBatch(work={"id": "v1", "title": "Game"}))
+    await import_subject(session, subject(115, "v1", "v2"))
+    await import_batch(session, "v2", VNDBImportBatch(work={"id": "v2", "title": "Other"}))
+    assert not await fetch(session, VNDB_MATCHES, {})
+    assert not await fetch(session, "SELECT id FROM entity_identity_membership WHERE is_active", {})
+    assert len(await fetch(session, vndb.CURRENT_REFERENCES, {})) == 2

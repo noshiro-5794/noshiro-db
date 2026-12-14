@@ -10,6 +10,7 @@ DISTINCT_RELATIONS = (
     "sequel",
     "prequel",
     "alternate-version",
+    "original-version",
     "alternative-version",
     "remake",
     "side-story",

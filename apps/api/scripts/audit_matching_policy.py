@@ -13,6 +13,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.config import settings
+from api.contexts.identity.vndb import CURRENT_REFERENCES
 from api.contexts.matching.distinct_works import DISTINCT_RELATIONS
 from api.contexts.matching.evaluation import WORK_FAMILIES, WorkFamily
 from api.contexts.matching.evaluation import work_family as candidate_family
@@ -23,7 +24,34 @@ from api.shared.inference import payload_hash
 from api.worker.candidates import POLICY_VERSION, ProviderCandidateService
 from api.worker.session import session_scope
 
-SAME_WORK = """
+VNDB_MATCHES = (
+    """
+    WITH current_refs AS ("""
+    + CURRENT_REFERENCES
+    + """),
+    references_by_work AS (
+        SELECT DISTINCT ref.entity_id AS lhs,ref.vndb_id
+        FROM current_refs ref JOIN work w ON w.entity_id=ref.entity_id
+        WHERE w.work_type IN ('galgame','game') AND ref.vndb_id ~ '^v[1-9][0-9]*$'
+    ), numbered AS (
+        SELECT lhs,vndb_id,count(*) OVER (PARTITION BY lhs) AS ids_per_work,
+               count(*) OVER (PARTITION BY vndb_id) AS works_per_id
+        FROM references_by_work
+    )
+    SELECT DISTINCT refs.lhs,e.entity_id AS rhs
+    FROM numbered refs
+    JOIN provider src ON src.slug='vndb'
+    JOIN provider_namespace n ON n.provider_id=src.id AND n.slug='vn'
+    JOIN provider_record r ON r.namespace_id=n.id AND r.external_id=refs.vndb_id
+      AND r.status='active'
+    JOIN entity_representation e ON e.provider_record_id=r.id AND e.is_active
+    JOIN work w ON w.entity_id=e.entity_id AND w.work_type='galgame'
+    WHERE refs.ids_per_work=1 AND refs.works_per_id=1
+    """
+)
+
+SAME_WORK = (
+    """
 WITH signature_matches AS (
     SELECT DISTINCT c.left_entity_id AS lhs,c.right_entity_id AS rhs
     FROM match_candidate c JOIN candidate_decision d ON d.candidate_id=c.id
@@ -73,7 +101,12 @@ WITH signature_matches AS (
 SELECT lhs,rhs FROM signature_matches
 UNION
 SELECT lhs,rhs FROM official_matches
+UNION
 """
+    + "("
+    + VNDB_MATCHES
+    + ")"
+)
 
 DISTINCT_WORK = """
 SELECT DISTINCT relation.from_entity_id AS lhs,relation.to_entity_id AS rhs
