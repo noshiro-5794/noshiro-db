@@ -29,6 +29,7 @@ def policy_fingerprint(policy: Any) -> str:
             "prompt": PROMPT_VERSION,
             "candidate_policy": policy.policy_version,
             "minimum_score": str(policy.minimum_score),
+            "minimum_model_confidence": str(policy.minimum_model_confidence),
             "minimum_margin": str(policy.minimum_margin),
             "minimum_evidence_types": policy.minimum_evidence_types,
             "required_precision": str(policy.required_evaluation_precision),

@@ -47,11 +47,19 @@ class Manifest(BaseModel):
     prompt_version: str
     candidate_policy: str
     minimum_score: Decimal
+    minimum_model_confidence: Decimal | None = Field(default=None, ge=0, le=1)
     minimum_margin: Decimal | None = None
     minimum_evidence_types: int | None = None
     required_precision: Decimal | None = None
     work_family: WorkFamily | None = None
     cases: list[Case]
+
+    @property
+    def confidence_floor(self) -> Decimal:
+        # Earlier frozen manifests used the candidate score for both comparisons.
+        if self.minimum_model_confidence is None:
+            return self.minimum_score
+        return self.minimum_model_confidence
 
 
 def load(path: Path) -> Manifest:
@@ -213,7 +221,7 @@ async def evaluate(manifest: Manifest, max_model_calls: int) -> dict[str, Any]:
             eligible = (
                 bind
                 and case.cohort == "candidate_threshold"
-                and proposal.confidence >= manifest.minimum_score
+                and proposal.confidence >= manifest.confidence_floor
             )
             result = f"{'bind' if eligible else 'withhold'}_{case.expected}"
             gated[case.cohort][result] += 1
@@ -235,12 +243,14 @@ def qualification(manifest: Manifest, report: dict[str, Any], policy: Any) -> li
     if (
         manifest.candidate_policy,
         manifest.minimum_score,
+        manifest.confidence_floor,
         manifest.minimum_margin,
         manifest.minimum_evidence_types,
         manifest.required_precision,
     ) != (
         policy.policy_version,
         policy.minimum_score,
+        policy.minimum_model_confidence,
         policy.minimum_margin,
         policy.minimum_evidence_types,
         policy.required_evaluation_precision,
@@ -324,7 +334,24 @@ async def record(manifest: Manifest, report: dict[str, Any]) -> dict[str, Any]:
         return {"recorded": bool(result), "passed": not problems, "reasons": problems}
 
 
-async def run(manifest: Manifest, max_model_calls: int, *, record_result: bool) -> dict[str, Any]:
+async def run(
+    manifest: Manifest,
+    max_model_calls: int,
+    *,
+    record_result: bool,
+    probe_confidence: Decimal | None = None,
+) -> dict[str, Any]:
+    if probe_confidence is not None:
+        if record_result or max_model_calls:
+            raise ValueError("A confidence probe can only replay cached results.")
+        if not probe_confidence.is_finite() or not 0 <= probe_confidence <= 1:
+            raise ValueError("Confidence must be between zero and one.")
+        replay = manifest.model_copy(update={"minimum_model_confidence": probe_confidence})
+        return {
+            "probe_confidence": str(probe_confidence),
+            "frozen_confidence": str(manifest.confidence_floor),
+            **await evaluate(replay, 0),
+        }
     report = await evaluate(manifest, max_model_calls)
     if record_result:
         report["evaluation"] = await record(manifest, report)
@@ -338,11 +365,25 @@ if __name__ == "__main__":
     parser.add_argument(
         "--record", action="store_true", help="Record the evaluation in PostgreSQL."
     )
+    parser.add_argument(
+        "--probe-confidence",
+        type=Decimal,
+        help="Replay cached proposals at another confidence floor without recording a pass.",
+    )
     args = parser.parse_args()
+    if args.probe_confidence is not None and (args.record or args.max_model_calls):
+        parser.error("--probe-confidence cannot be combined with --record or model calls")
     if args.max_model_calls < 0:
         parser.error("--max-model-calls must be non-negative")
     print(
         json.dumps(
-            asyncio.run(run(load(args.manifest), args.max_model_calls, record_result=args.record))
+            asyncio.run(
+                run(
+                    load(args.manifest),
+                    args.max_model_calls,
+                    record_result=args.record,
+                    probe_confidence=args.probe_confidence,
+                )
+            )
         )
     )

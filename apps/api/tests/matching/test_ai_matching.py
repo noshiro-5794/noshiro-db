@@ -11,6 +11,7 @@ from api.contexts.matching import service
 from api.contexts.matching.domain import MatchProposal, bind_allowed, structured_sides
 from api.shared.ai import AIError
 from scripts import audit_matching_policy
+from scripts import evaluate_matching_holdout as holdout
 from scripts.audit_matching_policy import SourceLabels, select_holdout, select_related_challenges
 
 
@@ -133,7 +134,10 @@ def binding_inputs():
             score=Decimal("0.9999"), runner_up_margin=Decimal("0.1"), hard_conflicts=[]
         ),
         policy=SimpleNamespace(
-            minimum_score=Decimal("0.995"), minimum_margin=Decimal("0.05"), minimum_evidence_types=2
+            minimum_score=Decimal("0.995"),
+            minimum_model_confidence=Decimal("0.995"),
+            minimum_margin=Decimal("0.05"),
+            minimum_evidence_types=2,
         ),
         evidence_types=2,
         left_kind="work",
@@ -142,6 +146,16 @@ def binding_inputs():
         right_types={"anime"},
         library_conflict=False,
     )
+
+
+def test_model_confidence_and_candidate_similarity_are_independent():
+    inputs = binding_inputs()
+    inputs["proposal"] = MatchProposal(decision="bind", confidence="0.97", reason="same work")
+    assert not bind_allowed(**inputs)
+    inputs["policy"].minimum_model_confidence = Decimal("0.97")
+    assert bind_allowed(**inputs)
+    inputs["candidate"].score = Decimal("0.97")
+    assert not bind_allowed(**inputs)
 
 
 def test_binding_requires_every_independent_gate():
@@ -410,3 +424,28 @@ async def test_success_persists_usage_and_applies_only_current_evidence(
         apply.assert_awaited_once()
         assert apply.await_args.args[3].reason == "insufficient evidence"
     failed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_confidence_probe_uses_only_cached_predictions(monkeypatch):
+    manifest = holdout.Manifest(
+        format="catalogue-holdout-v2",
+        fingerprint="a" * 64,
+        model="test",
+        prompt_version="v1",
+        candidate_policy="candidate-v1",
+        minimum_score=Decimal("0.995"),
+        cases=[],
+    )
+    evaluate = AsyncMock(return_value={})
+    monkeypatch.setattr(holdout, "evaluate", evaluate)
+    probe = Decimal("0.95")
+    report = await holdout.run(manifest, 0, record_result=False, probe_confidence=probe)
+    assert report == {"probe_confidence": "0.95", "frozen_confidence": "0.995"}
+    replay, limit = evaluate.await_args.args
+    assert replay.confidence_floor == probe and limit == 0
+    assert replay.minimum_score == manifest.minimum_score == manifest.confidence_floor
+    for calls, record in [(1, False), (0, True)]:
+        with pytest.raises(ValueError, match="only replay"):
+            await holdout.run(manifest, calls, record_result=record, probe_confidence=probe)
+    evaluate.assert_awaited_once()

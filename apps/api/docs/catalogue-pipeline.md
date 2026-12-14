@@ -234,6 +234,15 @@ model, prompt, candidate policy and thresholds. Anime with conflicting episode
 coverage is held for source reconciliation. The evaluator leaves the production
 policy and work identities unchanged.
 
+Candidate similarity (`minimum_score`) controls retrieval eligibility. Model
+confidence (`minimum_model_confidence`) applies to the proposed bind. The
+migration preserves both cutoffs at their original values. Changing either
+invalidates prior qualification. Older manifests replay with their original
+shared cutoff. To inspect cached votes at a different confidence floor, run
+`uv run python -m scripts.evaluate_matching_holdout FILE --probe-confidence 0.95`.
+A probe cannot call the model or record a pass. Use a fresh independent
+holdout to qualify a policy after calibration.
+
 Holdout preparation removes comparisons blocked by current source facts before
 sampling. The manifest counts excluded candidate rows in each cohort. During a
 replay, `current_conflict` indicates a binding guard and `input_changed`

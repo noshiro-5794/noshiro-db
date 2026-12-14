@@ -56,7 +56,7 @@ def bind_allowed(
     return all(
         (
             proposal.decision == "bind",
-            proposal.confidence >= policy.minimum_score,
+            proposal.confidence >= policy.minimum_model_confidence,
             candidate.score >= policy.minimum_score,
             candidate.runner_up_margin >= policy.minimum_margin,
             evidence_types >= policy.minimum_evidence_types,

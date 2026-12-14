@@ -451,6 +451,14 @@ async def test_recorded_holdout_only_qualifies_the_current_policy(integration_se
     }
     assert not (await holdout.record(manifest, result))["recorded"]
     assert await service.automatic_policy_ready(session, policy, policy.policy_version)
+    assert manifest.confidence_floor == policy.minimum_score
+    recalibrated = manifest.model_copy(update={"minimum_model_confidence": policy.minimum_margin})
+    assert holdout.qualification(recalibrated, result, policy) == ["configuration_changed"]
+    assert policy_fingerprint(policy) != policy_fingerprint(
+        SimpleNamespace(
+            **{**dict(policy._mapping), "minimum_model_confidence": policy.minimum_margin}
+        )
+    )
     (changed,) = await fetch(
         session,
         "UPDATE ai_policy SET minimum_margin=0.1 WHERE id=:id RETURNING *",
