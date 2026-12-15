@@ -28,12 +28,14 @@ from api.shared.inference import create_run, fail_run, finish_run, payload_hash
 from api.worker.candidates import POLICY_VERSION
 from api.worker.session import session_scope
 from scripts.audit_matching_policy import DISTINCT_WORK, SAME_WORK, SourceLabels, summary
+from scripts.holdout_discovery import SourcePair, replay
 
 USE_CASE = "entity_matching_evaluation"
 
 
 class Case(BaseModel):
     candidate_id: UUID
+    source_pair: SourcePair | None = None
     input_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     cohort: Literal["candidate_threshold", "related_distinct"]
     expected: Literal["same", "distinct"]
@@ -87,18 +89,25 @@ async def assess(
     manifest: Manifest, case: Case, labels: SourceLabels, *, allow_model: bool
 ) -> tuple[str, MatchProposal | None]:
     async with session_scope() as session:
-        rows = await fetch(
-            session,
-            """
-            SELECT c.*,lhs.work_type AS left_type,rhs.work_type AS right_type
-            FROM match_candidate c JOIN work lhs ON lhs.entity_id=c.left_entity_id
-            JOIN work rhs ON rhs.entity_id=c.right_entity_id WHERE c.id=:id
-            """,
-            {"id": case.candidate_id},
-        )
-        if not rows:
-            return "input_changed", None
-        candidate = rows[0]
+        candidate: Any
+        if case.source_pair:
+            ranked = await replay(session, case.source_pair)
+            if not ranked or case.source_pair.id != case.candidate_id:
+                return "input_changed", None
+            candidate, payload, evidence_types = ranked
+        else:
+            rows = await fetch(
+                session,
+                """
+                SELECT c.*,lhs.work_type AS left_type,rhs.work_type AS right_type
+                FROM match_candidate c JOIN work lhs ON lhs.entity_id=c.left_entity_id
+                JOIN work rhs ON rhs.entity_id=c.right_entity_id WHERE c.id=:id
+                """,
+                {"id": case.candidate_id},
+            )
+            if not rows:
+                return "input_changed", None
+            candidate = rows[0]
         if candidate.policy_version != manifest.candidate_policy:
             return "input_changed", None
         family = candidate_family(candidate.left_type, candidate.right_type)
@@ -112,7 +121,8 @@ async def assess(
             return "label_changed", None
         if not await sources_allow_ai(session, candidate):
             return "source_policy_changed", None
-        payload, evidence_types = await matching_input(session, candidate)
+        if not case.source_pair:
+            payload, evidence_types = await matching_input(session, candidate)
         if payload["hard_conflicts"]:
             return "current_conflict", None
         if payload_hash(payload) != case.input_hash:
@@ -171,7 +181,19 @@ async def assess(
             use_case=USE_CASE,
             prompt_version=manifest.prompt_version,
             model=manifest.model,
-            metadata={"manifest": manifest.fingerprint, "candidate_id": str(case.candidate_id)},
+            metadata={
+                "manifest": manifest.fingerprint,
+                "candidate_id": str(case.candidate_id),
+                **(
+                    {
+                        "source_replay": True,
+                        "source_entity_id": str(case.source_pair.source),
+                        "target_entity_id": str(case.source_pair.target),
+                    }
+                    if case.source_pair
+                    else {}
+                ),
+            },
         )
 
     usage: dict[str, Any] = {}

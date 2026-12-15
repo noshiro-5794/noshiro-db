@@ -24,6 +24,7 @@ from api.worker.subject_import import import_subject
 from api.worker.tasks import catalogue_changes as catalogue_tasks
 from scripts import evaluate_matching_holdout as holdout
 from scripts.audit_matching_policy import EVALUATED_PAIRS, SourceLabels
+from scripts.holdout_discovery import SourcePair, replay
 
 
 @pytest.mark.asyncio
@@ -89,7 +90,11 @@ async def test_holdout_dry_run_and_resume_preserve_identity(
     (candidate,) = await fetch(
         session, "SELECT * FROM match_candidate WHERE id=CAST(:id AS uuid)", {"id": identifier}
     )
-    payload, _ = await service.matching_input(session, candidate)
+    payload, evidence_types = await service.matching_input(session, candidate)
+    pair = SourcePair(source=source, target=target)
+    ranked = await replay(session, pair)
+    assert ranked and ranked[1:] == (payload, evidence_types)
+    assert ranked[0].id == SourcePair(source=target, target=source).id
     manifest = holdout.Manifest(
         format="catalogue-holdout-v2",
         fingerprint="f" * 64,
@@ -129,6 +134,9 @@ async def test_holdout_dry_run_and_resume_preserve_identity(
     monkeypatch.setattr(holdout, "complete_json", completion)
     case = manifest.cases[0]
     assert await holdout.assess(manifest, case, labels, allow_model=False) == ("ready", None)
+    replay_case = case.model_copy(update={"source_pair": pair, "candidate_id": pair.id})
+    assert await holdout.assess(manifest, replay_case, labels, allow_model=False) == ("ready", None)
+    assert len(await fetch(session, "SELECT id FROM match_candidate", {})) == 1
     provider.assert_not_awaited()
     completion.assert_not_awaited()
     status, proposal = await holdout.assess(manifest, case, labels, allow_model=True)
@@ -390,7 +398,10 @@ async def test_backfill_resumes_with_current_cached_inference_after_policy_appro
         assert tuple(state) == ("accepted", "accepted", "display")
         assert await resolve(session, source) == await resolve(session, outside)
     else:
-        assert tuple(state) == ("pending", "pending", "match")
+        # A verified policy can publish the already settled pair without adding
+        # a third provider with conflicting coverage or an abstaining vote.
+        phase = "match" if variant == "shadow" else "display"
+        assert tuple(state) == ("pending", "pending", phase)
         assert not await fetch(session, "SELECT id FROM candidate_decision", {})
         assert await resolve(session, source) != await resolve(session, outside)
     model.assert_awaited_once()

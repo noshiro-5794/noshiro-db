@@ -8,7 +8,12 @@ import pytest
 from pydantic import ValidationError
 
 from api.contexts.matching import service
-from api.contexts.matching.domain import MatchProposal, bind_allowed, structured_sides
+from api.contexts.matching.domain import (
+    MatchProposal,
+    bind_allowed,
+    corroborated_release,
+    structured_sides,
+)
 from api.shared.ai import AIError
 from scripts import audit_matching_policy
 from scripts import evaluate_matching_holdout as holdout
@@ -449,3 +454,24 @@ async def test_confidence_probe_uses_only_cached_predictions(monkeypatch):
         with pytest.raises(ValueError, match="only replay"):
             await holdout.run(manifest, calls, record_result=record, probe_confidence=probe)
     evaluate.assert_awaited_once()
+
+
+def test_release_evidence_preserves_seasons_and_rejects_partial_dates():
+    base = {
+        "names": ["Sample \uff12"],
+        "release_date": "2024-01-01",
+        "episode_count": 12,
+        "platform": "WEB",
+    }
+    other = {**base, "names": ["sample 2"], "platform": "ONA", "release_date": "2024-01-02"}
+    assert corroborated_release(base, other, "anime")
+    for changes in (
+        {"episode_count": 24},
+        {"platform": "MOVIE"},
+        {"names": ["Sample"]},
+        {"release_date": "2024-01-03"},
+        {"release_date": "2024"},
+    ):
+        assert not corroborated_release(base, {**other, **changes}, "anime")
+    assert not corroborated_release(base, other, "game")
+    assert corroborated_release(base, base, "galgame")

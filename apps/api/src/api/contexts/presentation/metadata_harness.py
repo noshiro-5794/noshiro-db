@@ -28,7 +28,7 @@ from .synopsis_language import JAPANESE_KANA, SYNOPSIS_LANGUAGE_SQL
 from .synopsis_publication import ARCHIVED_BUNDLE, recover_title, revalidate
 from .work_fields import MAX_FIELDS, FieldChoice
 
-PROMPT_VERSION = "metadata-v9"
+PROMPT_VERSION = "metadata-v10"
 MAX_VALIDATION_FAILURES = 2
 type AutomaticGenerationState = Literal["ready", "awaiting_identity", "no_eligible_identity"]
 

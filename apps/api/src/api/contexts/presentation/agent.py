@@ -65,6 +65,17 @@ that support the rewritten premise. Keep the remaining fields in the same JSON s
 """
 
 
+LOCALE_INSTRUCTIONS = {
+    "ja": (
+        "出力するあらすじと項目名は日本語で書いてください。原文が中国語や英語でも、"
+        "ひらがなを含む自然な日本語で、根拠のある設定や出来事を簡潔に言い換えてください。"
+        "数字を含む固有名詞は役割などで表現し、情報が少ない場合は短い一文にまとめてください。"
+    ),
+    "zh": "请用简体中文撰写简介和字段名。用自己的话概述有依据的情节。材料简短时只写一句。",
+    "en": "Write the synopsis and field labels in English. A brief premise can be one sentence.",
+}
+
+
 class FieldSelection(BaseModel):
     field_id: int = Field(gt=0)
     label: str = Field(min_length=1, max_length=80)
@@ -116,8 +127,12 @@ async def propose_with_model(
     if not bundle.get("ai_evidence") or bundle["entity"]["entity_type"] != "work":
         raise ValueError("A work bundle filtered for AI use is required.")
     base = propose(bundle)
+    locale = bundle["language"].split("-", 1)[0].lower()
+    system = SYSTEM_PROMPT + (REPAIR_PROMPT if repair else "")
+    if bundle["descriptions"]:
+        system += "\nIf a premise is supported, supply a nonempty description and cite its ids."
     raw, usage = await complete_json(
-        system=SYSTEM_PROMPT + (REPAIR_PROMPT if repair else ""),
+        system=system + "\n" + LOCALE_INSTRUCTIONS.get(locale, ""),
         payload=_bundle_for_prompt(bundle),
         disable_reasoning=True,
     )

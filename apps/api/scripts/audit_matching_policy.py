@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.config import settings
 from api.contexts.identity.vndb import CURRENT_REFERENCES
-from api.contexts.matching.distinct_works import DISTINCT_RELATIONS
+from api.contexts.matching.distinct_works import DISTINCT_RELATIONS, anime_coverage_conflict
 from api.contexts.matching.evaluation import WORK_FAMILIES, WorkFamily
 from api.contexts.matching.evaluation import work_family as candidate_family
 from api.contexts.matching.prompt import PROMPT_VERSION
@@ -23,6 +23,7 @@ from api.db import fetch
 from api.shared.inference import payload_hash
 from api.worker.candidates import POLICY_VERSION, ProviderCandidateService
 from api.worker.session import session_scope
+from scripts.holdout_discovery import SourcePair, replay
 
 VNDB_MATCHES = (
     """
@@ -179,16 +180,17 @@ ORDER BY c.score DESC,c.runner_up_margin DESC,c.id
 """
 
 RELATED_CHALLENGES = f"""
-WITH related(lhs,rhs) AS (
-  SELECT * FROM unnest(CAST(:left_ids AS uuid[]),CAST(:right_ids AS uuid[]))
+WITH related AS MATERIALIZED (
+    SELECT c.* FROM match_candidate c
+    JOIN unnest(CAST(:left_ids AS uuid[]),CAST(:right_ids AS uuid[])) AS pairs(lhs,rhs)
+      ON c.left_entity_id=pairs.lhs AND c.right_entity_id=pairs.rhs
+    WHERE c.score>=0.5 AND (c.score<:score OR c.runner_up_margin<:margin)
+      AND c.policy_version=:version AND c.hard_conflicts='[]'::jsonb
 )
 SELECT c.*,lhs.work_type AS left_type,rhs.work_type AS right_type
-FROM related JOIN match_candidate c
-  ON c.left_entity_id=related.lhs AND c.right_entity_id=related.rhs
+FROM related c
 JOIN work lhs ON lhs.entity_id=c.left_entity_id JOIN work rhs ON rhs.entity_id=c.right_entity_id
-WHERE c.score>=0.5
-  AND (c.score<:score OR c.runner_up_margin<:margin)
-  AND {EVALUATION_EVIDENCE}
+WHERE {EVALUATION_EVIDENCE}
 ORDER BY c.score DESC,c.runner_up_margin DESC,c.id
 """
 
@@ -366,7 +368,10 @@ async def screen_current_conflicts(
 
 
 async def prepare_holdout(
-    *, max_per_label: int, work_family: WorkFamily | None = None
+    *,
+    max_per_label: int,
+    work_family: WorkFamily | None = None,
+    source_pairs: tuple[SourcePair, ...] = (),
 ) -> dict[str, Any]:
     """Select deterministic cases and freeze the exact inference input fingerprints."""
     async with session_scope() as session:
@@ -401,7 +406,9 @@ async def prepare_holdout(
             labels.pair(row.left_entity_id, row.right_entity_id)
             for row in await fetch(session, EVALUATED_PAIRS, {})
         }
-        related = labels.distinct_source_pairs()
+        related = [
+            pair for pair in labels.distinct_source_pairs() if labels.pair(*pair) not in evaluated
+        ]
         challenges = await fetch(
             session,
             RELATED_CHALLENGES,
@@ -460,6 +467,58 @@ async def prepare_holdout(
                     "input_hash": payload_hash(payload),
                 }
             )
+        # A source-ID bind can pre-empt candidate creation. Re-rank unseen entries
+        # without persisting a candidate or accepting labels from the caller.
+        used = evaluated | {
+            labels.pair(c.left_entity_id, c.right_entity_id) for _, _, c, _ in samples
+        }
+        counts_by_family = Counter(
+            (family, label)
+            for cohort, label, _, family in samples
+            if cohort == "candidate_threshold"
+        )
+        for pair in source_pairs:
+            key = labels.pair(pair.source, pair.target)
+            expected = labels.label(key)
+            if key in used or expected not in {"same", "distinct"}:
+                continue
+            if all(
+                counts_by_family[f, expected] >= max_per_label
+                for f in WORK_FAMILIES
+                if work_family is None or work_family == f
+            ):
+                continue
+            ranked = await replay(session, pair)
+            if ranked is None:
+                continue
+            entry, payload, evidence_types = ranked
+            kind = candidate_family(entry.left_type, entry.right_type)
+            if (
+                kind is None
+                or (work_family and kind != work_family)
+                or counts_by_family[kind, expected] >= max_per_label
+            ):
+                continue
+            if (
+                entry.score < policy.minimum_score
+                or entry.runner_up_margin < policy.minimum_margin
+                or evidence_types < policy.minimum_evidence_types
+                or payload["hard_conflicts"]
+                or await anime_coverage_conflict(session, left=pair.source, right=pair.target)
+            ):
+                continue
+            used.add(key)
+            counts_by_family[kind, expected] += 1
+            cases.append(
+                {
+                    "candidate_id": str(pair.id),
+                    "source_pair": pair.model_dump(mode="json"),
+                    "cohort": "candidate_threshold",
+                    "expected": expected,
+                    "work_family": kind,
+                    "input_hash": payload_hash(payload),
+                }
+            )
     manifest = {
         "format": "catalogue-holdout-v2",
         "candidate_policy": POLICY_VERSION,
@@ -477,7 +536,10 @@ async def prepare_holdout(
             "related_distinct": sum(row.id in blocked for row in challenges),
         },
         "inventory": dict(inventory),
-        "selected": dict(Counter(label for label, _ in selection)),
+        "source_replays": sum("source_pair" in item for item in cases),
+        "selected": dict(
+            Counter(item["expected"] for item in cases if item["cohort"] == "candidate_threshold")
+        ),
         "related_distinct": {"eligible_pairs": challenge_count, "selected": len(challenge_sample)},
         "cases": cases,
     }
@@ -558,6 +620,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prompt", help="Analyze only saved proposals from this prompt.")
     parser.add_argument("--prepare-holdout", type=Path, metavar="FILE")
+    parser.add_argument(
+        "--source-pairs",
+        type=Path,
+        help="JSON list of unlabelled source and target UUIDs to re-rank.",
+    )
     parser.add_argument("--max-per-label", type=int, default=256)
     parser.add_argument("--work-family", choices=("anime", "visual-novel"))
     args = parser.parse_args()
@@ -567,7 +634,16 @@ if __name__ == "__main__":
         parser.error("--work-family requires --prepare-holdout")
     if args.prepare_holdout:
         manifest = asyncio.run(
-            prepare_holdout(max_per_label=args.max_per_label, work_family=args.work_family)
+            prepare_holdout(
+                max_per_label=args.max_per_label,
+                work_family=args.work_family,
+                source_pairs=tuple(
+                    SourcePair.model_validate(item)
+                    for item in json.loads(args.source_pairs.read_text())
+                )
+                if args.source_pairs
+                else (),
+            )
         )
         with args.prepare_holdout.open("x", encoding="utf-8") as output:
             json.dump(manifest, output, ensure_ascii=False, indent=2)

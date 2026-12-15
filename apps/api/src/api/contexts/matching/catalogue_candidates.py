@@ -8,8 +8,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api.config import settings
 from api.contexts.identity.resolution import MAX_REDIRECT_DEPTH
 from api.contexts.matching.distinct_works import DISTINCT_RELATIONS
+from api.contexts.matching.domain import MatchProposal, corroborated_release
 from api.contexts.matching.prompt import PROMPT_VERSION
+from api.contexts.matching.service import (
+    automatic_policy_ready,
+    enabled_policy,
+    matching_input,
+    sources_allow_ai,
+)
 from api.db import fetch
+from api.shared.inference import payload_hash
 
 ANIME_SOURCES = {"anilist": "anime", "mal": "anime", "bangumi": "subject"}
 GAME_SOURCES = {"bangumi": "subject", "vndb": "vn"}
@@ -21,7 +29,7 @@ async def pending_counterparts(
     """Return the strongest viable pending comparison per outside identity."""
     supported = ANIME_SOURCES if work_type == "anime" else GAME_SOURCES
     families = ("anime",) if work_type == "anime" else ("galgame", "game")
-    return await fetch(
+    rows = await fetch(
         session,
         """
         WITH RECURSIVE sources(slug, namespace) AS (
@@ -89,13 +97,14 @@ async def pending_counterparts(
           )
           ORDER BY r.root,c.score DESC,c.runner_up_margin DESC,c.id
         )
-        SELECT best.id,best.policy_version,best.score,best.runner_up_margin, EXISTS (
+        SELECT best.*,c.left_entity_id,c.right_entity_id,c.hard_conflicts, EXISTS (
           SELECT 1 FROM ai_proposal p JOIN ai_run r ON r.id=p.run_id
           WHERE p.match_candidate_id=best.id AND r.status='succeeded'
             AND p.status='pending' AND p.created_at>=best.updated_at
             AND r.prompt_version=:prompt AND r.model=:model
         ) AS evaluated
-        FROM best ORDER BY best.score DESC,best.runner_up_margin DESC,best.id
+        FROM best JOIN match_candidate c ON c.id=best.id
+        ORDER BY best.score DESC,best.runner_up_margin DESC,best.id
         """,
         {
             "members": list(members),
@@ -108,3 +117,58 @@ async def pending_counterparts(
             "model": settings.ai_model,
         },
     )
+    return await actionable_candidates(session, rows, work_type)
+
+
+async def actionable_candidates(
+    session: AsyncSession, rows: list[Any], work_type: str
+) -> list[Any]:
+    """Only an actionable comparison can delay display of an established identity.
+
+    Preserve deferred candidates. Reconsider them on changed source evidence, model
+    or policy. Until automatic matching qualifies, keep the shadow queue intact.
+    """
+    if not rows:
+        return []
+    policy = await enabled_policy(session)
+    if not policy or not await automatic_policy_ready(session, policy, policy.policy_version):
+        return rows
+    result = []
+    for row in rows:
+        if (
+            row.policy_version != policy.policy_version
+            or row.score < policy.minimum_score
+            or row.runner_up_margin < policy.minimum_margin
+        ):
+            continue
+        payload, evidence_types = await matching_input(session, row)
+        if (
+            payload["hard_conflicts"]
+            or evidence_types < policy.minimum_evidence_types
+            or not corroborated_release(payload["left_work"], payload["right_work"], work_type)
+            or not await sources_allow_ai(session, row)
+        ):
+            continue
+        if row.evaluated:
+            current = await fetch(
+                session,
+                """
+                SELECT r.output FROM ai_proposal p JOIN ai_run r ON r.id=p.run_id
+                WHERE p.match_candidate_id=:id AND p.status='pending' AND r.status='succeeded'
+                  AND r.use_case='entity_matching' AND r.model=:model AND r.prompt_version=:prompt
+                  AND r.input_hash=:digest
+                ORDER BY r.created_at DESC,r.id DESC LIMIT 1
+            """,
+                {
+                    "id": row.id,
+                    "model": settings.ai_model,
+                    "prompt": PROMPT_VERSION,
+                    "digest": payload_hash(payload),
+                },
+            )
+            if current:
+                vote = MatchProposal.model_validate(current[0].output)
+                if vote.decision != "bind" or vote.confidence < policy.minimum_model_confidence:
+                    continue
+        result.append(row)
+    return result
