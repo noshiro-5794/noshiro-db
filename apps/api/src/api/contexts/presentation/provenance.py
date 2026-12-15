@@ -7,10 +7,20 @@ from typing import Any
 from api.shared.timestamps import isoformat
 
 DESCRIPTION_CHARS = 1500
+# A system requirements block or a season label has no plot to rewrite.
+# Anchor every line so a short synopsis followed by specifications stays usable.
 SYNOPSIS_EVIDENCE = r"""
     provider.slug IS DISTINCT FROM 'mal'
     AND description.text ~ '[[:alnum:]]'
     AND lower(btrim(normalize(description.text, NFKC), E' \t\r\n')) <> 'n/a'
+    AND normalize(description.text, NFKC) !~* (
+        '^\s*(【動作環境】\s*)?OS\s*:\s*(Windows|Mac OS|Linux)[^\r\n]*'
+        || '(\s*(CPU|メモリ|画面|HDD|DirectX|※)[^\r\n]*)*\s*$'
+    )
+    AND description.text !~* (
+        '^\s*The [a-z-]+ season of <i>[^<>]+</i>[.]\s*'
+        || '(<br\s*/?>\s*)*<i>Note: Includes Episodes [0-9]+-[0-9]+[.]</i>\s*$'
+    )
 """
 
 PROVENANCE = """

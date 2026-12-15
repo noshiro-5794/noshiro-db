@@ -665,3 +665,28 @@ async def test_source_profiles_enable_collection_only_after_merge(bangumi_sessio
     assert await refresh_work(session, root) == 3
     assert await collection_available(session, entity_id=root, members=members)
     assert await refresh_work(session, root) == 0
+
+
+@pytest.mark.asyncio
+async def test_synopsis_evidence_requires_more_than_system_or_episode_details(integration_session):
+    from api.contexts.presentation.provenance import SYNOPSIS_EVIDENCE
+
+    rows = await fetch(
+        integration_session,
+        f"""
+        SELECT description.id FROM unnest(CAST(:samples AS text[]))
+        WITH ORDINALITY description(text,id) CROSS JOIN (SELECT 'bangumi' AS slug) provider
+        WHERE {SYNOPSIS_EVIDENCE} ORDER BY description.id
+    """,
+        {
+            "samples": [
+                "OS\uff1aWindows98/XP",
+                "【動作環境】\r\n OS : Windows 98\r\n CPU : Pentium\r\n メモリ: 64 MB\r\n ※DirectX",
+                "The second season of <i>Example</i>.<br>\n<i>Note: Includes Episodes 14-26.</i>",
+                "OS: Windows 98\nA detective investigates the vanished station.",
+                "The second season of <i>Example</i>. The detective returns.",
+                "A traveller searches for a missing map.",
+            ]
+        },
+    )
+    assert [row.id for row in rows] == [4, 5, 6]
