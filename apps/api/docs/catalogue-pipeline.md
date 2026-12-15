@@ -204,8 +204,12 @@ The inventory counts source-attested same and distinct pairs that pass the
 current candidate thresholds, alongside unlabelled pairs. The manifest
 deduplicates independently linked identities and excludes previously
 evaluated pairs. Source replays made without a stored candidate also reserve
-the corresponding pair. These diagnostic requests record both source entity
-IDs in the inference metadata and never qualify a production policy. The
+the corresponding pair. Standalone diagnostic requests never qualify a policy. To cover pairs
+that official ID imports resolved before candidate generation, pass
+`--source-pairs FILE` when preparing a manifest. The JSON array contains
+only `source` and `target` UUIDs. The evaluator derives labels from the
+current source graph and replays the production ranker in read-only mode.
+It records both IDs to exclude those pairs from future samples. The
 manifest records the candidate, label and input fingerprint for
 each example using the current candidate
 version, prompt, model and policy thresholds. Preparing a manifest does not
@@ -232,7 +236,16 @@ results from the audit records. It reports threshold and related-work cases
 separately. Add `--record` to store the evaluated manifest and its metrics in
 PostgreSQL. A catalogue-wide pass requires a complete holdout and qualifying
 same-work and distinct-work examples in both work families. Each family must
-meet the configured precision. The worker checks the evaluation against its
+meet the configured precision after the same release checks used by the
+worker. The report retains model votes and numerical results separately.
+Automatic binding requires a shared full title and consistent dates. Animation
+also requires a matching episode count, compatible known formats and release
+dates at most a day apart. Visual novels require the same release day. A
+conflicting or ambiguous VNDB reference vetoes the bind. Neither the expected
+label nor prior identity membership supplies the release checks.
+A verified policy allows established multi-source works to proceed to display
+when a third source lacks sufficient evidence or the current model abstains.
+Single-source works remain ineligible. The worker checks the evaluation against its
 model, prompt, candidate policy and thresholds. Anime with conflicting episode
 coverage is held for source reconciliation. The evaluator leaves the production
 policy and work identities unchanged.

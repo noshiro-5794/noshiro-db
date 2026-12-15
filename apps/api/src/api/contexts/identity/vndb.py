@@ -5,6 +5,7 @@ import re
 from collections.abc import Iterator
 from typing import Any
 from urllib.parse import urlparse
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,9 +16,16 @@ from api.db import fetch
 POLICY = "official-cross-id-v1"
 
 
-CURRENT_REFERENCES = """
-    SELECT DISTINCT f.entity_id, current.observation_id, f.value #>> '{}' AS vndb_id
-    FROM predicate p JOIN fact f ON f.predicate_id=p.id
+def _reference_query(condition: str) -> str:
+    # Filter by predicate and identifiers before joining the observation history.
+    return f"""
+    SELECT DISTINCT f.entity_id, current.observation_id, f.value #>> '{{}}' AS vndb_id
+    FROM (
+        SELECT id,entity_id,value FROM fact
+        WHERE predicate_id=(SELECT id FROM predicate WHERE slug='external-id-vndb')
+          AND status<>'rejected' AND NOT is_machine_generated AND ({condition})
+        OFFSET 0
+    ) f
     JOIN fact_evidence ev ON ev.fact_id=f.id
     JOIN provider_current_observation current ON current.observation_id=ev.observation_id
     JOIN provider_record r ON r.id=current.provider_record_id AND r.status='active'
@@ -25,15 +33,19 @@ CURRENT_REFERENCES = """
       AND rep.is_active
     JOIN provider_namespace n ON n.id=r.namespace_id AND n.slug='subject'
     JOIN provider src ON src.id=n.provider_id AND src.slug='bangumi'
-    WHERE p.slug='external-id-vndb' AND f.status<>'rejected' AND NOT f.is_machine_generated
-      AND current.schema_name='index.work'
+    WHERE current.schema_name='index.work'
 """
+
+
+CURRENT_REFERENCES = _reference_query("true")
+_REFERENCES_BY_ID = _reference_query("value=CAST(:value AS jsonb)")
+_REFERENCES_BY_PAIR = _reference_query("entity_id=:source OR value=CAST(:value AS jsonb)")
 
 
 async def reconcile(session: AsyncSession, entity_id: Any, vndb_id: str) -> Any:
     rows = await fetch(
         session,
-        CURRENT_REFERENCES + " AND f.value=CAST(:value AS jsonb)",
+        _REFERENCES_BY_ID,
         {"value": json.dumps(vndb_id.lower())},
     )
     if len(rows) == 1:
@@ -48,7 +60,7 @@ async def unique_reference(
     """Require a single current reference and disjoint provider coverage."""
     references = await fetch(
         session,
-        CURRENT_REFERENCES + " AND (f.entity_id=:source OR f.value=CAST(:value AS jsonb))",
+        _REFERENCES_BY_PAIR,
         {"source": bangumi_id, "value": json.dumps(external_id)},
     )
     if len(references) != 1 or tuple(references[0]) != (bangumi_id, observation_id, external_id):
@@ -230,3 +242,33 @@ async def observe_bangumi(
         if len(matches) == 1:
             await bind_pair(session, entity_id, matches[0].entity_id, observation_id, external_id)
     return await resolution.resolve(session, entity_id)
+
+
+async def compatible_references(session: AsyncSession, left: UUID, right: UUID) -> bool:
+    """Veto a conflicting or non-unique cross-reference, never infer a bind from one."""
+    providers = await fetch(
+        session,
+        """
+        SELECT DISTINCT e.entity_id,p.slug,r.external_id
+        FROM entity_representation e JOIN provider_record r ON r.id=e.provider_record_id
+        JOIN provider_namespace n ON n.id=r.namespace_id JOIN provider p ON p.id=n.provider_id
+        WHERE e.entity_id=ANY(:ids) AND e.is_active AND r.status='active'
+          AND (p.slug,n.slug) IN (('vndb','vn'),('bangumi','subject'))
+    """,
+        {"ids": [left, right]},
+    )
+    records = {row.slug: row for row in providers}
+    if len(providers) != 2 or records.keys() != {"vndb", "bangumi"}:
+        return False
+    bangumi = records["bangumi"].entity_id
+    external = records["vndb"].external_id
+    if records["vndb"].entity_id == bangumi:
+        return False
+    links = await fetch(
+        session,
+        _REFERENCES_BY_PAIR,
+        {"source": bangumi, "value": json.dumps(external)},
+    )
+    return not links or (
+        len(links) == 1 and links[0].entity_id == bangumi and links[0].vndb_id == external
+    )

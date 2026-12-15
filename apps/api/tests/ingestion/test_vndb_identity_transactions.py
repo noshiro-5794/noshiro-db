@@ -74,6 +74,7 @@ async def test_explicit_current_identifier_binds_once_and_keeps_source_represent
     (reference,) = await fetch(session, VNDB_MATCHES, {})
     assert reference.lhs == bangumi_id
     assert reference.rhs != bangumi_id
+    assert await vndb.compatible_references(session, bangumi_id, reference.rhs)
     assert await resolution.resolve(session, reference.rhs) == entity_id
     assert (
         await import_batch(session, "v1", VNDBImportBatch(work={"id": "v1", "title": "VN"}))
@@ -89,6 +90,15 @@ async def test_explicit_current_identifier_binds_once_and_keeps_source_represent
     assert (
         await fetch(session, "SELECT count(*) AS n FROM entity_representation WHERE is_active", {})
     )[0].n == 2
+
+
+@pytest.mark.asyncio
+async def test_another_release_with_the_same_title_cannot_override_the_reference(vndb_session):
+    session = vndb_session
+    bangumi_id, _ = await bangumi_reference(session)
+    other = await import_batch(session, "v2", VNDBImportBatch(work={"id": "v2", "title": "VN"}))
+    assert not await vndb.compatible_references(session, other, bangumi_id)
+    assert not await vndb.compatible_references(session, bangumi_id, other)
 
 
 @pytest.mark.asyncio
