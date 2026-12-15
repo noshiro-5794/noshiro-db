@@ -12,9 +12,11 @@ from api.config import settings
 from api.contexts.identity.work_families import are_bindable
 from api.contexts.index import resolution
 from api.contexts.matching.distinct_works import anime_coverage_conflict, explicitly_distinct
+from api.contexts.matching.domain import MatchProposal
 from api.contexts.matching.prompt import PROMPT_VERSION
 from api.contexts.matching.service import (
     USE_CASE,
+    apply_policy,
     automatic_policy_ready,
     finish_proposal,
     matching_input,
@@ -112,7 +114,9 @@ async def has_current_evidence(session: AsyncSession, proposal: Any, candidate: 
     return not payload["hard_conflicts"] and payload_hash(payload) == proposal.input_hash
 
 
-async def decide(session: AsyncSession, proposal: Any, eligible: bool) -> str:
+async def decide(
+    session: AsyncSession, proposal: Any, eligible: bool, *, policy: Any = None
+) -> str:
     candidates = await fetch(
         session,
         """
@@ -155,6 +159,21 @@ async def decide(session: AsyncSession, proposal: Any, eligible: bool) -> str:
                 session, proposal.proposal_id, "abstained", "The model input is no longer current."
             )
             return "stale_evidence"
+        if policy is not None:
+            candidate = candidates[0]
+            _, evidence_types = await matching_input(session, candidate)
+            await apply_policy(
+                session,
+                candidate,
+                policy,
+                MatchProposal.model_validate(proposal.payload),
+                proposal.proposal_id,
+                evidence_types,
+            )
+            states = await fetch(
+                session, "SELECT status FROM ai_proposal WHERE id=:id", {"id": proposal.proposal_id}
+            )
+            return "accepted" if states[0].status == "accepted" else "blocked"
         reason = (
             f"Admin conservative batch: AI bind at {proposal.confidence} "
             f"confidence on candidate score {proposal.score}."
@@ -288,7 +307,10 @@ async def apply_proposals(
             continue
         try:
             async with session.begin_nested():
-                outcome = await decide(session, proposal, eligible)
+                if policy is not None:
+                    outcome = await decide(session, proposal, eligible, policy=policy)
+                else:
+                    outcome = await decide(session, proposal, eligible)
             if outcome in {"already_bound", "blocked", "already_decided", "stale_evidence"}:
                 summary[outcome] = summary.get(outcome, 0) + 1
                 if outcome == "stale_evidence":

@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api.config import settings
 from api.contexts.index import resolution
 from api.contexts.matching.distinct_works import anime_coverage_conflict, explicitly_distinct
-from api.contexts.matching.domain import MatchProposal, bind_allowed
+from api.contexts.matching.domain import MatchProposal, bind_allowed, corroborated_release
 from api.contexts.matching.evaluation import PROTOCOL, policy_fingerprint
 from api.contexts.matching.prompt import PROMPT_VERSION, SYSTEM_PROMPT
 from api.db import fetch
@@ -204,6 +204,11 @@ async def apply_policy(
             session, proposal_id, "The sources describe different episode coverage."
         )
         return
+    work_type = next(row.work_type for row in types if row.entity_id == endpoints[0])
+    attrs = await current_work_attributes(session, list(map(str, endpoints)))
+    if not corroborated_release(attrs[str(endpoints[0])], attrs[str(endpoints[1])], work_type):
+        await defer_proposal(session, proposal_id, "Insufficient independent release evidence.")
+        return
     reason = "Passed calibrated conservative auto-bind gate."
     await resolution.decide(
         session,
@@ -274,6 +279,13 @@ async def matching_input(
     left_id, right_id = str(candidate.left_entity_id), str(candidate.right_entity_id)
     if attributes is None:
         attributes = await current_work_attributes(session, [left_id, right_id])
+    return matching_payload(candidate, attributes, evidence)
+
+
+def matching_payload(
+    candidate: Any, attributes: dict[str, dict[str, Any]], evidence: list[dict[str, Any]]
+) -> tuple[dict[str, Any], int]:
+    left_id, right_id = str(candidate.left_entity_id), str(candidate.right_entity_id)
     left, right = attributes[left_id], attributes[right_id]
     comparison, current_conflicts = ProviderCandidateService._compare(source=left, target=right)
     hard_conflicts = list(candidate.hard_conflicts)

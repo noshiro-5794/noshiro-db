@@ -200,3 +200,14 @@ def test_ai_japanese_synopsis_requires_kana(description, valid):
         is_machine_generated=True,
     )
     assert (not validate(bundle(), proposal, language="ja-JP")) is valid
+
+
+@pytest.mark.asyncio
+async def test_repair_repeats_the_requested_locale_after_the_example(monkeypatch):
+    data = {**bundle(), "language": "ja-JP", "ai_evidence": True}
+    complete = AsyncMock(return_value=({}, {}))
+    monkeypatch.setattr(agent, "complete_json", complete)
+    await agent.propose_with_model(data, repair=True)
+    prompt = complete.await_args.kwargs["system"]
+    assert prompt.endswith(agent.LOCALE_INSTRUCTIONS["ja"])
+    assert "ひらがな" in prompt

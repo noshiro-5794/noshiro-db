@@ -21,6 +21,45 @@ STRUCTURED_PREDICATES = ("release-date", "release-period", "episode-count", "pla
 NAME_RANK = {"original": 0, "official": 1, "romanized": 2, "short": 3, "alias": 4, "translated": 5}
 
 
+def candidate_evidence(
+    *,
+    source_entity_id: str,
+    target_entity_id: str,
+    source_text: str,
+    target_text: str,
+    similarity: float,
+    provider_pair: str,
+    source_attributes: dict[str, Any],
+    target_attributes: dict[str, Any],
+    comparison: dict[str, Any],
+) -> tuple[tuple[str, dict[str, Any], float], ...]:
+    """Build the same evidence for persisted candidates and read-only replays."""
+    return (
+        (
+            "title_similarity",
+            {
+                "provider_pair": provider_pair,
+                "source_text": source_text,
+                "target_text": target_text,
+                "similarity": round(similarity, 4),
+            },
+            round(min(max(similarity, 0.0), 1.0), 4),
+        ),
+        (
+            "work_attributes",
+            {
+                "provider_pair": provider_pair,
+                "source_entity_id": source_entity_id,
+                "target_entity_id": target_entity_id,
+                "source": source_attributes,
+                "target": target_attributes,
+                "comparison": comparison,
+            },
+            1,
+        ),
+    )
+
+
 class ProviderCandidateService:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
@@ -718,29 +757,16 @@ class ProviderCandidateService:
                 round(similarity, 4) != float(current.score)
                 or round(margin, 4) != float(current.runner_up_margin)
             )
-            for kind, value, weight in (
-                (
-                    "title_similarity",
-                    {
-                        "provider_pair": provider_pair,
-                        "source_text": source_text,
-                        "target_text": target_text,
-                        "similarity": round(similarity, 4),
-                    },
-                    round(min(max(similarity, 0.0), 1.0), 4),
-                ),
-                (
-                    "work_attributes",
-                    {
-                        "provider_pair": provider_pair,
-                        "source_entity_id": source_entity_id,
-                        "target_entity_id": target_entity_id,
-                        "source": source_attributes,
-                        "target": target_attributes,
-                        "comparison": comparison,
-                    },
-                    1,
-                ),
+            for kind, value, weight in candidate_evidence(
+                source_entity_id=source_entity_id,
+                target_entity_id=target_entity_id,
+                source_text=source_text,
+                target_text=target_text,
+                similarity=similarity,
+                provider_pair=provider_pair,
+                source_attributes=source_attributes,
+                target_attributes=target_attributes,
+                comparison=comparison,
             ):
                 updates = await fetch(
                     self.session,

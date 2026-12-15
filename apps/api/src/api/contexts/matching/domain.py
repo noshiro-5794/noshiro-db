@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import date
 from decimal import Decimal
 from typing import Any, Literal
+from unicodedata import normalize
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -66,3 +68,40 @@ def bind_allowed(
             not library_conflict,
         )
     )
+
+
+def corroborated_release(left: dict[str, Any], right: dict[str, Any], work_type: str) -> bool:
+    """A matching translation or franchise title alone cannot identify a release."""
+
+    def title_keys(work: dict[str, Any]) -> set[str]:
+        return {
+            " ".join(normalize("NFKC", title).casefold().split())
+            for title in work["names"]
+            if title.strip()
+        }
+
+    if not title_keys(left) & title_keys(right):
+        return False
+    if not left["release_date"] or not right["release_date"]:
+        return False
+    try:
+        delta = abs(
+            (
+                date.fromisoformat(left["release_date"]) - date.fromisoformat(right["release_date"])
+            ).days
+        )
+    except ValueError:
+        return False
+    if work_type in {"game", "galgame"}:
+        return delta == 0
+    if (
+        work_type != "anime"
+        or not left["episode_count"]
+        or left["episode_count"] != right["episode_count"]
+    ):
+        return False
+    formats = {"ONA": "WEB", "剧场版": "MOVIE", "TV_SHORT": "TV"}
+    first, second = (str(item.get("platform") or "").upper() for item in (left, right))
+    if first and second and formats.get(first, first) != formats.get(second, second):
+        return False
+    return delta <= 1
