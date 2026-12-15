@@ -20,7 +20,7 @@ from api.contexts.matching.evaluation import PROTOCOL, WORK_FAMILIES, WorkFamily
 from api.contexts.matching.evaluation import work_family as candidate_family
 from api.contexts.matching.prompt import PROMPT_VERSION, SYSTEM_PROMPT
 from api.contexts.matching.service import USE_CASE as MATCHING_USE_CASE
-from api.contexts.matching.service import matching_input, sources_allow_ai
+from api.contexts.matching.service import matching_input, release_supported, sources_allow_ai
 from api.db import fetch
 from api.shared.ai import AIError, complete_json
 from api.shared.ai_availability import provider_available
@@ -86,7 +86,12 @@ def load(path: Path) -> Manifest:
 
 
 async def assess(
-    manifest: Manifest, case: Case, labels: SourceLabels, *, allow_model: bool
+    manifest: Manifest,
+    case: Case,
+    labels: SourceLabels,
+    *,
+    allow_model: bool,
+    release_checks: dict[UUID, bool] | None = None,
 ) -> tuple[str, MatchProposal | None]:
     async with session_scope() as session:
         candidate: Any
@@ -142,6 +147,10 @@ async def assess(
             session, left=candidate.left_entity_id, right=candidate.right_entity_id
         ):
             return "coverage_conflict", None
+        if release_checks is not None and case.cohort == "candidate_threshold":
+            release_checks[case.candidate_id] = await release_supported(
+                session, candidate, candidate.left_type, payload["left_work"], payload["right_work"]
+            )
         parameters = {
             "use_case": USE_CASE,
             "model": manifest.model,
@@ -224,6 +233,8 @@ async def evaluate(manifest: Manifest, max_model_calls: int) -> dict[str, Any]:
     votes: dict[str, Counter[str]] = defaultdict(Counter)
     gated: dict[str, Counter[str]] = defaultdict(Counter)
     families: dict[WorkFamily, Counter[str]] = defaultdict(Counter)
+    release_checks: dict[UUID, bool] = {}
+    releases: dict[WorkFamily, Counter[str]] = defaultdict(Counter)
     threshold = [case for case in manifest.cases if case.cohort == "candidate_threshold"]
     challenges = [case for case in manifest.cases if case.cohort == "related_distinct"]
     cases = (
@@ -231,7 +242,9 @@ async def evaluate(manifest: Manifest, max_model_calls: int) -> dict[str, Any]:
     )
     for case in cases:
         allow_model = counts["model_attempts"] < max_model_calls
-        status, proposal = await assess(manifest, case, labels, allow_model=allow_model)
+        status, proposal = await assess(
+            manifest, case, labels, allow_model=allow_model, release_checks=release_checks
+        )
         counts[status] += 1
         if status in {"scored", "provider_error", "model_error"}:
             counts["model_attempts"] += 1
@@ -249,6 +262,10 @@ async def evaluate(manifest: Manifest, max_model_calls: int) -> dict[str, Any]:
             gated[case.cohort][result] += 1
             if case.work_family and case.cohort == "candidate_threshold":
                 families[case.work_family][result] += 1
+                accepted = eligible and release_checks[case.candidate_id]
+                releases[case.work_family][
+                    f"{'bind' if accepted else 'withhold'}_{case.expected}"
+                ] += 1
     return {
         "manifest": manifest.fingerprint,
         "cases": len(manifest.cases),
@@ -257,6 +274,8 @@ async def evaluate(manifest: Manifest, max_model_calls: int) -> dict[str, Any]:
             name: {"model": summary(values), "numeric_gate": summary(gated[name])}
             for name, values in votes.items()
         },
+        "release_gate": summary(sum(releases.values(), Counter())),
+        "family_release_gates": {family: summary(values) for family, values in releases.items()},
         "family_numeric_gates": {family: summary(values) for family, values in families.items()},
     }
 
@@ -285,7 +304,7 @@ def qualification(manifest: Manifest, report: dict[str, Any], policy: Any) -> li
     if report["status"].get("scored", 0) + report["status"].get("reused", 0) != len(manifest.cases):
         problems.append("incomplete_holdout")
     for family in WORK_FAMILIES:
-        counts = report["family_numeric_gates"].get(family, {})
+        counts = report["family_release_gates"].get(family, {})
         same, distinct = counts.get("bind_same", 0), counts.get("bind_distinct", 0)
         if not same or not (distinct + counts.get("withhold_distinct", 0)):
             problems.append(f"{family}:insufficient_qualified_cases")
@@ -339,16 +358,8 @@ async def record(manifest: Manifest, report: dict[str, Any]) -> dict[str, Any]:
                 "version": manifest.candidate_policy,
                 "dataset": manifest.fingerprint,
                 "count": report["status"].get("scored", 0) + report["status"].get("reused", 0),
-                "precision": report["cohorts"]
-                .get("candidate_threshold", {})
-                .get("numeric_gate", {})
-                .get("precision_on_labelled_binds")
-                or 0,
-                "recall": report["cohorts"]
-                .get("candidate_threshold", {})
-                .get("numeric_gate", {})
-                .get("recall_on_labelled_same_works")
-                or 0,
+                "precision": report["release_gate"].get("precision_on_labelled_binds") or 0,
+                "recall": report["release_gate"].get("recall_on_labelled_same_works") or 0,
                 "metrics": json.dumps(metrics),
                 "passed": not problems,
             },

@@ -7,7 +7,7 @@ from api.contexts.matching.distinct_works import DISTINCT_RELATIONS
 from api.contexts.matching.prompt import PROMPT_VERSION
 from api.shared.inference import payload_hash
 
-PROTOCOL = "catalogue-matching-holdout-v2"
+PROTOCOL = "catalogue-matching-holdout-v3"
 type WorkFamily = Literal["anime", "visual-novel"]
 WORK_FAMILIES: tuple[WorkFamily, ...] = ("anime", "visual-novel")
 

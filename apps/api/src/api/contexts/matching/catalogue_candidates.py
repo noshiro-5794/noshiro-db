@@ -8,12 +8,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api.config import settings
 from api.contexts.identity.resolution import MAX_REDIRECT_DEPTH
 from api.contexts.matching.distinct_works import DISTINCT_RELATIONS
-from api.contexts.matching.domain import MatchProposal, corroborated_release
+from api.contexts.matching.domain import MatchProposal
 from api.contexts.matching.prompt import PROMPT_VERSION
 from api.contexts.matching.service import (
     automatic_policy_ready,
     enabled_policy,
     matching_input,
+    release_supported,
     sources_allow_ai,
 )
 from api.db import fetch
@@ -145,7 +146,9 @@ async def actionable_candidates(
         if (
             payload["hard_conflicts"]
             or evidence_types < policy.minimum_evidence_types
-            or not corroborated_release(payload["left_work"], payload["right_work"], work_type)
+            or not await release_supported(
+                session, row, work_type, payload["left_work"], payload["right_work"]
+            )
             or not await sources_allow_ai(session, row)
         ):
             continue

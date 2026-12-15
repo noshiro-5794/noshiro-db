@@ -9,6 +9,7 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.config import settings
+from api.contexts.identity.vndb import compatible_references
 from api.contexts.index import resolution
 from api.contexts.matching.distinct_works import anime_coverage_conflict, explicitly_distinct
 from api.contexts.matching.domain import MatchProposal, bind_allowed, corroborated_release
@@ -98,6 +99,21 @@ async def defer_proposal(session: AsyncSession, proposal_id: Any, reason: str) -
         " AND policy_reason IS DISTINCT FROM :reason RETURNING id",
         {"id": proposal_id, "reason": reason},
     )
+
+
+async def release_supported(
+    session: AsyncSession,
+    candidate: Any,
+    work_type: str,
+    left: dict[str, Any],
+    right: dict[str, Any],
+) -> bool:
+    """Check the same source facts at evaluation, scheduling and commit time."""
+    if not corroborated_release(left, right, work_type):
+        return False
+    if work_type == "anime":
+        return True
+    return await compatible_references(session, candidate.left_entity_id, candidate.right_entity_id)
 
 
 async def apply_policy(
@@ -206,7 +222,9 @@ async def apply_policy(
         return
     work_type = next(row.work_type for row in types if row.entity_id == endpoints[0])
     attrs = await current_work_attributes(session, list(map(str, endpoints)))
-    if not corroborated_release(attrs[str(endpoints[0])], attrs[str(endpoints[1])], work_type):
+    if not await release_supported(
+        session, candidate, work_type, attrs[str(endpoints[0])], attrs[str(endpoints[1])]
+    ):
         await defer_proposal(session, proposal_id, "Insufficient independent release evidence.")
         return
     reason = "Passed calibrated conservative auto-bind gate."

@@ -442,7 +442,8 @@ async def test_recorded_holdout_only_qualifies_the_current_policy(integration_se
     result = {
         "status": {"reused": len(manifest.cases)},
         "cohorts": {"candidate_threshold": {"numeric_gate": holdout.summary(stats)}},
-        "family_numeric_gates": {"anime": stats, "visual-novel": stats},
+        "release_gate": holdout.summary(stats + stats),
+        "family_release_gates": {"anime": stats, "visual-novel": stats},
     }
 
     @asynccontextmanager
@@ -452,8 +453,14 @@ async def test_recorded_holdout_only_qualifies_the_current_policy(integration_se
 
     monkeypatch.setattr(holdout, "session_scope", scope)
     assert holdout.qualification(
-        manifest, {**result, "family_numeric_gates": {"anime": stats}}, policy
+        manifest, {**result, "family_release_gates": {"anime": stats}}, policy
     ) == ["visual-novel:insufficient_qualified_cases"]
+    failed = Counter({"bind_same": 1, "bind_distinct": 1})
+    assert holdout.qualification(
+        manifest,
+        {**result, "family_release_gates": {"anime": stats, "visual-novel": failed}},
+        policy,
+    ) == ["visual-novel:precision_below_requirement"]
     assert not await service.automatic_policy_ready(session, policy, policy.policy_version)
     assert await holdout.record(manifest, result) == {
         "recorded": True,
